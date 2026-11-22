@@ -43,6 +43,10 @@ class FileExplorerLogger(
     private val logListType = object : TypeToken<List<LogHolder>>() {}.type
     private val dateFormat = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.getDefault())
 
+    private fun currentTimestamp(): String = synchronized(dateFormat) {
+        dateFormat.format(Date())
+    }
+
     // ERROR LOGGING FUNCTIONS
     /**
      * Log a string error message
@@ -50,7 +54,7 @@ class FileExplorerLogger(
     fun logError(message: String) {
         val errorLog = LogHolder(
             message = message,
-            timestamp = dateFormat.format(Date())
+            timestamp = currentTimestamp()
         )
         scope.launch {
             saveError(errorLog)
@@ -63,11 +67,21 @@ class FileExplorerLogger(
     fun logError(exception: Throwable) {
         val errorLog = LogHolder(
             message = exception.stackTraceToString(),
-            timestamp = dateFormat.format(Date())
+            timestamp = currentTimestamp()
         )
         scope.launch {
             saveError(errorLog)
         }
+    }
+
+    /** Persist an error log before returning; intended for crash diagnostics collected on next startup. */
+    suspend fun logErrorAndWait(message: String) {
+        saveError(
+            LogHolder(
+                message = message,
+                timestamp = currentTimestamp()
+            )
+        )
     }
 
     /**
@@ -128,7 +142,7 @@ class FileExplorerLogger(
     fun logWarning(message: String) {
         val warningLog = LogHolder(
             message = message,
-            timestamp = dateFormat.format(Date())
+            timestamp = currentTimestamp()
         )
         scope.launch {
             saveWarning(warningLog)
@@ -141,7 +155,7 @@ class FileExplorerLogger(
     fun logWarning(exception: Throwable) {
         val warningLog = LogHolder(
             message = exception.printFullStackTrace(),
-            timestamp = dateFormat.format(Date())
+            timestamp = currentTimestamp()
         )
         scope.launch {
             saveWarning(warningLog)
@@ -207,11 +221,21 @@ class FileExplorerLogger(
     fun logInfo(message: String) {
         val infoLog = LogHolder(
             message = message,
-            timestamp = dateFormat.format(Date())
+            timestamp = currentTimestamp()
         )
         scope.launch {
             saveInfo(infoLog)
         }
+    }
+
+    /** Persist an info log before returning; use sparingly for crash-critical stage markers. */
+    suspend fun logInfoAndWait(message: String) {
+        saveInfo(
+            LogHolder(
+                message = message,
+                timestamp = currentTimestamp()
+            )
+        )
     }
 
     /**

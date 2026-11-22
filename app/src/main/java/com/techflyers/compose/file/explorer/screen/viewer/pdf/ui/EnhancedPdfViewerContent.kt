@@ -104,6 +104,11 @@ import com.techflyers.compose.file.explorer.screen.viewer.document.ui.DocumentSe
 import com.techflyers.compose.file.explorer.screen.viewer.document.ui.DocumentTopBar
 import com.techflyers.compose.file.explorer.screen.viewer.pdf.CustomPdfViewerFragment
 import com.techflyers.compose.file.explorer.screen.viewer.pdf.misc.DocumentShareHelper
+import com.techflyers.compose.file.explorer.screen.viewer.pdf.reflow.ReflowConfigBar
+import com.techflyers.compose.file.explorer.screen.viewer.pdf.reflow.ReflowHost
+import com.techflyers.compose.file.explorer.screen.viewer.pdf.reflow.rememberNativeReflowAvailable
+import com.techflyers.compose.file.explorer.screen.viewer.pdf.reflow.ReflowSettings
+import com.techflyers.compose.file.explorer.screen.viewer.pdf.reflow.ReflowSettingsStore
 import com.techflyers.compose.file.explorer.screen.viewer.pdf.operations.AnnotationType
 import com.techflyers.compose.file.explorer.screen.viewer.pdf.operations.PdfAnnotationItem
 import com.techflyers.compose.file.explorer.screen.viewer.pdf.operations.PdfOperations
@@ -170,6 +175,14 @@ fun EnhancedPdfViewerContent(
     var isBookmarked by remember { mutableStateOf(false) }
     var isNightMode by remember { mutableStateOf(false) }
 
+    // ── Reflow (port of KOReader's PDF reflow: text_wrap / font_size / word_spacing ...) ─────
+    val reflowStore = remember { ReflowSettingsStore(context) }
+    val reflowDocKey = remember(documentUri) { ReflowSettingsStore.keyFor(documentUri) }
+    var reflowSettings by remember { mutableStateOf(reflowStore.load(reflowDocKey)) }
+    val nativeReflowAvailable = rememberNativeReflowAvailable()
+    var reflowTargetPage by remember { mutableStateOf<Int?>(null) }
+    var showReflowBar by remember { mutableStateOf(reflowSettings.enabled) }
+
     // Page tracking
     var currentPage by remember { mutableIntStateOf(0) } // 0-based
     var totalPages by remember { mutableIntStateOf(0) }
@@ -227,6 +240,29 @@ fun EnhancedPdfViewerContent(
         pdfFragment?.isHorizontalScrollLocked = isHorizontalScrollLocked
         pdfFragment?.isVerticalScrollLocked = isVerticalScrollLocked
         pdfFragment?.isZoomLocked = isZoomLocked
+    }
+
+    val updateReflowSettings: (ReflowSettings) -> Unit = { updated ->
+        reflowSettings = updated
+        reflowStore.save(reflowDocKey, updated)
+    }
+
+    // "ReflowUpdated" event: turning reflow on/off keeps the reading position (page mapping)
+    val setReflowEnabled: (Boolean) -> Unit = { on ->
+        if (on != reflowSettings.enabled) {
+            updateReflowSettings(reflowSettings.copy(enabled = on))
+            if (on) {
+                showReflowBar = true
+                showToolbars = true
+            } else {
+                pdfFragment?.scrollToPage(currentPage)
+            }
+        }
+    }
+
+    // Remember where the reader was when reflow gets switched on, so the reflowed view opens there.
+    LaunchedEffect(reflowSettings.enabled) {
+        if (reflowSettings.enabled) reflowTargetPage = currentPage
     }
 
     suspend fun getOrCreateWorkingFile(): File = withContext(Dispatchers.IO) {
@@ -304,8 +340,8 @@ fun EnhancedPdfViewerContent(
     }
 
     // Auto-hide control bars after 3.2 seconds of inactivity (disabled when menu or dialog is open)
-    LaunchedEffect(showToolbars, gestureState, interactionCount, isMenuOpen, isAnyDialogOpen) {
-        if (showToolbars && !isMenuOpen && !isAnyDialogOpen && gestureState == PdfView.GESTURE_STATE_IDLE) {
+    LaunchedEffect(showToolbars, gestureState, interactionCount, isMenuOpen, isAnyDialogOpen, showReflowBar) {
+        if (showToolbars && !showReflowBar && !isMenuOpen && !isAnyDialogOpen && gestureState == PdfView.GESTURE_STATE_IDLE) {
             delay(3200)
             showToolbars = false
         }
@@ -433,7 +469,7 @@ fun EnhancedPdfViewerContent(
             onDismiss = { showGoToPageDialog = false },
             onConfirm = { page ->
                 showGoToPageDialog = false
-                pdfFragment?.scrollToPage(page - 1)
+                if (reflowSettings.enabled) reflowTargetPage = page - 1 else pdfFragment?.scrollToPage(page - 1)
                 currentPage = page - 1
                 showToolbars = true
                 interactionCount++
@@ -678,7 +714,8 @@ fun EnhancedPdfViewerContent(
                 }
 
                 fragment.onPageChanged = { page, total ->
-                    currentPage = page
+                    // while reflow is showing, the reflow list owns the reading position
+                    if (!reflowSettings.enabled) currentPage = page
                     totalPages = total
                     showIndicator = true
                     interactionCount++
@@ -721,6 +758,46 @@ fun EnhancedPdfViewerContent(
                 }
             }
         )
+
+        // ── Reflow overlay (re-wrapped text on top of the native viewer) ──────────────
+        if (reflowSettings.enabled) {
+            ReflowHost(
+                sourceUri = currentWorkingUri,
+                settings = reflowSettings,
+                nativeAvailable = nativeReflowAvailable,
+                targetPage = reflowTargetPage,
+                onTargetConsumed = { reflowTargetPage = null },
+                onPageChanged = { page -> currentPage = page },
+                onPageCount = { count -> if (totalPages <= 0) totalPages = count },
+                onTap = {
+                    showToolbars = !showToolbars
+                    interactionCount++
+                },
+                modifier = Modifier
+                    .fillMaxSize()
+                    .zIndex(1f)
+            )
+        }
+
+        // ── KOReader style reflow configuration bar ──────────────────────────────────
+        AnimatedVisibility(
+            visible = showReflowBar && showToolbars && !isAnnotating,
+            enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
+            exit = slideOutVertically(targetOffsetY = { it }) + fadeOut(),
+            modifier = Modifier
+                .align(Alignment.BottomCenter)
+                .zIndex(3f)
+        ) {
+            ReflowConfigBar(
+                settings = reflowSettings,
+                onChange = {
+                    updateReflowSettings(it)
+                    interactionCount++
+                },
+                onReflowToggle = { setReflowEnabled(it) },
+                nativeAvailable = nativeReflowAvailable == true
+            )
+        }
 
         // ClearPDF / Prism M3 Enhanced TopBar
         DocumentTopBar(
@@ -811,6 +888,13 @@ fun EnhancedPdfViewerContent(
                     getOrCreateWorkingFile()
                     showWatermarkDialog = true
                 }
+            },
+            isReflowEnabled = reflowSettings.enabled,
+            onReflowClick = { setReflowEnabled(!reflowSettings.enabled) },
+            onReflowSettingsClick = {
+                showReflowBar = true
+                showToolbars = true
+                interactionCount++
             },
             onInfoClick = {
                 showInfoDialog = true

@@ -84,3 +84,5 @@
 # Media3 & NextLib FFmpeg JNI Decoders
 -keep class io.github.anilbeesetti.nextlib.media3ext.** { *; }
 -keep class androidx.media3.decoder.** { *; }
+# Reflow: JNI bridge to the K2pdfopt engine (method names are resolved by libkoptjni.so)
+-keep class com.techflyers.compose.file.explorer.screen.viewer.pdf.reflow.KoptNative { *; }

@@ -17,8 +17,8 @@ android {
         applicationId = "com.techflyers.compose.file.explorer"
         minSdk = 26
         targetSdk = 36
-        versionCode = 17
-        versionName = "2.5"
+        versionCode = 18
+        versionName = "2.6"
     }
 
     dependenciesInfo {
@@ -93,6 +93,14 @@ android {
 
     packaging {
         jniLibs.useLegacyPackaging = true
+    }
+
+    // JNI bridge (app/src/main/cpp) to the K2pdfopt engine shipped by KOReader (see docs/REFLOW.md)
+    externalNativeBuild {
+        cmake {
+            path = file("src/main/cpp/CMakeLists.txt")
+            version = "3.22.1"
+        }
     }
 
     splits {

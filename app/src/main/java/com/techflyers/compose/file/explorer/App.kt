@@ -1,8 +1,11 @@
 package com.techflyers.compose.file.explorer
 
 import android.app.Application
+import android.app.ActivityManager
+import android.app.ApplicationExitInfo
 import android.content.Context
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
 import android.os.Process
 import android.widget.Toast
@@ -55,7 +58,9 @@ import kotlinx.coroutines.Dispatchers.IO
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.eclipse.tm4e.core.registry.IThemeSource
+import java.io.ByteArrayOutputStream
 import java.io.File
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.system.exitProcess
 
@@ -71,6 +76,7 @@ class App : Application(), coil3.SingletonImageLoader.Factory {
     }
 
     private val applicationScope = CoroutineScope(SupervisorJob() + IO)
+    private val textMateSetupStarted = AtomicBoolean(false)
 
     // Share-to-folder mode (opened on demand from Save to Prism)
     var isShareMode: Boolean by mutableStateOf(false)
@@ -136,11 +142,85 @@ class App : Application(), coil3.SingletonImageLoader.Factory {
         SftpRemoteClient.ensureBouncyCastle()
 
         appContext = this
+        collectPreviousProcessExitDiagnostics()
 
         cleanOnExitDir()
         MlKitInitializer.initialize(this)
         initRecycleBinCleanup()
     }
+
+    /**
+     * Native signals and C exit() calls bypass Thread.UncaughtExceptionHandler. Android keeps
+     * process-exit metadata (and often the native tombstone) for the next app launch.
+     */
+    private fun collectPreviousProcessExitDiagnostics() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) return
+        val preferences = getSharedPreferences("process_exit_diagnostics", Context.MODE_PRIVATE)
+        applicationScope.launch {
+            try {
+                val activityManager = getSystemService(ActivityManager::class.java) ?: return@launch
+                val lastReported = preferences.getLong("last_reported_timestamp", 0L)
+                val exits = activityManager.getHistoricalProcessExitReasons(packageName, 0, 10)
+                    .filter { it.processName == packageName && it.timestamp > lastReported && isDiagnosticExit(it.reason) }
+                    .sortedBy { it.timestamp }
+                    .takeLast(3)
+
+                for (exit in exits) {
+                    val report = buildString {
+                        append("Previous app process exit: reason=")
+                        append(exitReasonName(exit.reason)).append("(").append(exit.reason).append(")")
+                        append(" status=").append(exit.status)
+                        append(" timestampMs=").append(exit.timestamp)
+                        append(" process=").append(exit.processName)
+                        append(" pssKb=").append(exit.pss)
+                        append(" rssKb=").append(exit.rss)
+                        exit.description?.let { append("\ndescription=").append(it.take(1500)) }
+                        val trace = readExitTrace(exit)
+                        if (!trace.isNullOrBlank()) append("\nexit trace (truncated to 64 KiB):\n").append(trace)
+                    }
+                    logger.logErrorAndWait(report)
+                    preferences.edit().putLong("last_reported_timestamp", exit.timestamp).apply()
+                }
+            } catch (t: Throwable) {
+                logger.logError("Could not collect previous process exit diagnostics: ${t.stackTraceToString()}")
+            }
+        }
+    }
+
+    private fun isDiagnosticExit(reason: Int): Boolean = when (reason) {
+        ApplicationExitInfo.REASON_CRASH_NATIVE,
+        ApplicationExitInfo.REASON_CRASH,
+        ApplicationExitInfo.REASON_LOW_MEMORY,
+        ApplicationExitInfo.REASON_EXIT_SELF,
+        ApplicationExitInfo.REASON_SIGNALED,
+        ApplicationExitInfo.REASON_ANR -> true
+        else -> false
+    }
+
+    private fun exitReasonName(reason: Int): String = when (reason) {
+        ApplicationExitInfo.REASON_CRASH_NATIVE -> "native-crash"
+        ApplicationExitInfo.REASON_CRASH -> "java-crash"
+        ApplicationExitInfo.REASON_LOW_MEMORY -> "low-memory"
+        ApplicationExitInfo.REASON_EXIT_SELF -> "exit-self"
+        ApplicationExitInfo.REASON_SIGNALED -> "signaled"
+        ApplicationExitInfo.REASON_ANR -> "anr"
+        else -> "other"
+    }
+
+    private fun readExitTrace(exit: ApplicationExitInfo): String? = runCatching {
+        exit.traceInputStream?.use { input ->
+            val bytes = ByteArrayOutputStream()
+            val chunk = ByteArray(4096)
+            var remaining = 64 * 1024
+            while (remaining > 0) {
+                val count = input.read(chunk, 0, minOf(chunk.size, remaining))
+                if (count <= 0) break
+                bytes.write(chunk, 0, count)
+                remaining -= count
+            }
+            bytes.toString(Charsets.UTF_8.name())
+        }
+    }.getOrNull()
 
     private fun initRecycleBinCleanup() {
         if (preferencesManager.autoEmptyRecycleBin) {
@@ -194,6 +274,9 @@ class App : Application(), coil3.SingletonImageLoader.Factory {
     }
 
     private fun setupTextMate() {
+        // Both lazy managers can request this concurrently. GrammarRegistry and the TM4E
+        // language-definition reader are process-wide mutable registries, so start setup once.
+        if (!textMateSetupStarted.compareAndSet(false, true)) return
         applicationScope.launch {
             try {
                 val zipResolver = com.techflyers.compose.file.explorer.screen.textEditor.language.ZipFileResolver.getInstance(appContext)

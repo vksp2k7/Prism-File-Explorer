@@ -40,6 +40,7 @@ import com.techflyers.compose.file.explorer.R
 import com.techflyers.compose.file.explorer.base.BaseActivity
 import com.techflyers.compose.file.explorer.common.getUriInfo
 import com.techflyers.compose.file.explorer.common.showMsg
+import com.techflyers.compose.file.explorer.common.ui.FilenameExtensionInput
 import com.techflyers.compose.file.explorer.common.ui.autoShowKeyboard
 import com.techflyers.compose.file.explorer.common.ui.fastScrollbar
 import com.techflyers.compose.file.explorer.screen.main.MainActivity
@@ -719,18 +720,18 @@ class ShareReceiverActivity : BaseActivity() {
         val conflict = remember(value, existingFiles) {
             existingFiles.any { it.displayName.equals(value.trim(), ignoreCase = false) }
         }
-        OutlinedTextField(
-            value = value,
-            onValueChange = { onValueChange(it.replace("/", "").replace("\\", "")) },
-            label = { Text(label) },
+        FilenameExtensionInput(
+            initialFullName = value,
+            onFullNameChanged = { onValueChange(it.replace("/", "").replace("\\", "")) },
+            label = label,
+            outlined = true,
+            isFolder = false,
             isError = conflict,
+            autoFocusName = false,
             supportingText = if (conflict) {
                 { Text("Name exists — will be auto-renamed.", color = MaterialTheme.colorScheme.primary) }
             } else null,
-            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-            singleLine = true,
-            modifier = Modifier
-                .fillMaxWidth()
+            modifier = Modifier.fillMaxWidth()
         )
     }
 
@@ -793,7 +794,10 @@ class ShareReceiverActivity : BaseActivity() {
                 when (destHolder) {
                     is LocalFileHolder -> {
                         val destFolder = destHolder.file
-                        if (sharedUris.isNotEmpty()) {
+                        val needsSaf = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destFolder)
+                        if (needsSaf && !com.techflyers.compose.file.explorer.saf.SafStorageManager.ensureSafGrant(destFolder)) {
+                            allSuccess = false
+                        } else if (sharedUris.isNotEmpty()) {
                             sharedUris.forEachIndexed { idx, uri ->
                                 try {
                                     val customName = names.getOrNull(idx)?.trim()?.ifBlank { null }
@@ -802,7 +806,20 @@ class ShareReceiverActivity : BaseActivity() {
                                     val targetName = customName ?: fallback
                                     val destFile = getUniqueLocalFile(destFolder, targetName)
                                     contentResolver.openInputStream(uri)?.use { input ->
-                                        destFile.outputStream().use { output -> input.copyTo(output) }
+                                        if (needsSaf) {
+                                            val out = com.techflyers.compose.file.explorer.saf.SafStorageManager.openFileOutputStream(
+                                                file = destFile,
+                                                overwrite = true,
+                                                promptIfNeeded = false
+                                            )
+                                            if (out != null) {
+                                                out.use { output -> input.copyTo(output) }
+                                            } else {
+                                                allSuccess = false
+                                            }
+                                        } else {
+                                            destFile.outputStream().use { output -> input.copyTo(output) }
+                                        }
                                     } ?: run { allSuccess = false }
                                 } catch (e: Exception) {
                                     allSuccess = false
@@ -814,7 +831,18 @@ class ShareReceiverActivity : BaseActivity() {
                                 val name = names.firstOrNull()?.trim()?.ifBlank { null }
                                     ?: "shared_text_${System.currentTimeMillis()}.txt"
                                 val textFile = getUniqueLocalFile(destFolder, name)
-                                textFile.writeText(sharedText!!)
+                                if (needsSaf) {
+                                    if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.writeText(
+                                            file = textFile,
+                                            text = sharedText!!,
+                                            promptIfNeeded = false
+                                        )
+                                    ) {
+                                        allSuccess = false
+                                    }
+                                } else {
+                                    textFile.writeText(sharedText!!)
+                                }
                             } catch (e: Exception) {
                                 allSuccess = false
                                 e.printStackTrace()

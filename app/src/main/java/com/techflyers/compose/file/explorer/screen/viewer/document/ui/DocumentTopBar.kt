@@ -52,6 +52,8 @@ import androidx.compose.material.icons.rounded.CheckBox
 import androidx.compose.material.icons.rounded.CheckBoxOutlineBlank
 import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.Draw
+import androidx.compose.material.icons.rounded.FormatSize
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Save
@@ -95,6 +97,9 @@ fun DocumentTopBar(
     onConvertToImagesClick: (() -> Unit)? = null,
     onOrganizePagesClick: (() -> Unit)? = null,
     onWatermarkClick: (() -> Unit)? = null,
+    isReflowEnabled: Boolean = false,
+    onReflowClick: (() -> Unit)? = null,
+    onReflowSettingsClick: (() -> Unit)? = null,
     onInfoClick: () -> Unit,
     onPrintClick: () -> Unit,
     onMenuVisibilityChange: ((Boolean) -> Unit)? = null,
@@ -389,6 +394,35 @@ fun DocumentTopBar(
                                     showMenu = false
                                     onMenuVisibilityChange?.invoke(false)
                                     onAddImageClick()
+                                }
+                            )
+                        }
+                        if (onReflowClick != null) {
+                            DropdownMenuItem(
+                                text = { Text("Reflow text") },
+                                leadingIcon = { Icon(Icons.Rounded.FormatSize, null) },
+                                trailingIcon = {
+                                    Icon(
+                                        imageVector = if (isReflowEnabled) Icons.Rounded.CheckBox else Icons.Rounded.CheckBoxOutlineBlank,
+                                        contentDescription = null,
+                                        tint = if (isReflowEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    showMenu = false
+                                    onMenuVisibilityChange?.invoke(false)
+                                    onReflowClick()
+                                }
+                            )
+                        }
+                        if (onReflowSettingsClick != null && isReflowEnabled) {
+                            DropdownMenuItem(
+                                text = { Text("Reflow settings") },
+                                leadingIcon = { Icon(Icons.Rounded.Tune, null) },
+                                onClick = {
+                                    showMenu = false
+                                    onMenuVisibilityChange?.invoke(false)
+                                    onReflowSettingsClick()
                                 }
                             )
                         }
