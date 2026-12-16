@@ -12,7 +12,9 @@ import com.techflyers.compose.file.explorer.common.toRelativeString
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ContentHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.LocalFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.RemoteFileHolder
+import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.UsbFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ZipFileHolder
+import com.techflyers.compose.file.explorer.usb.UsbPartitionVolume
 import com.techflyers.compose.file.explorer.screen.main.tab.files.shizuku.ShizukuFileEntry
 import com.techflyers.compose.file.explorer.screen.main.tab.files.shizuku.ShizukuFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.shizuku.ShizukuManager
@@ -218,6 +220,33 @@ class CopyTask(
             sample is RemoteFileHolder && destHolder is ZipFileHolder ->
                 copyRemoteFilesToZip(sourcePath, destHolder)
 
+            sample is LocalFileHolder && destHolder is UsbFileHolder ->
+                copyToUsbFiles(sourcePath, destHolder)
+
+            sample is UsbFileHolder && destHolder is LocalFileHolder ->
+                copyUsbFilesToLocal(sourcePath, destHolder)
+
+            sample is UsbFileHolder && destHolder is UsbFileHolder ->
+                copyUsbFilesToUsb(sourcePath, destHolder)
+
+            sample is ZipFileHolder && destHolder is UsbFileHolder ->
+                copyZipFilesToUsb(sourcePath, destHolder)
+
+            sample is UsbFileHolder && destHolder is ZipFileHolder ->
+                copyUsbFilesToZip(sourcePath, destHolder)
+
+            sample is RemoteFileHolder && destHolder is UsbFileHolder ->
+                copyToUsbFiles(sourcePath, destHolder)
+
+            sample is UsbFileHolder && destHolder is RemoteFileHolder ->
+                copyUsbFilesToRemote(sourcePath, destHolder)
+
+            sample is ShizukuFileHolder && destHolder is UsbFileHolder ->
+                copyToUsbFiles(sourcePath, destHolder)
+
+            sample is UsbFileHolder && destHolder is ShizukuFileHolder ->
+                copyUsbFilesToShizuku(sourcePath, destHolder)
+
             else ->
                 throw IllegalStateException(globalClass.getString(R.string.unsupported_source_destination_combination))
         }
@@ -303,18 +332,20 @@ class CopyTask(
                     && source.isFolder
                     && (((source is ZipFileHolder && destHolder is ZipFileHolder) && (isSameZipFiles))
                             || (source is LocalFileHolder && destHolder is LocalFileHolder)
+                            || (source is UsbFileHolder && destHolder is UsbFileHolder
+                            && source.volume.volumeId == destHolder.volume.volumeId)
                             || (source is RemoteFileHolder && destHolder is RemoteFileHolder
                             && source.connection.id == destHolder.connection.id))
                 ) {
-                    val destPath = if (source is RemoteFileHolder && destHolder is RemoteFileHolder) {
-                        destHolder.remotePath
-                    } else {
-                        destHolder.uniquePath
+                    val destPath = when {
+                        source is RemoteFileHolder && destHolder is RemoteFileHolder -> destHolder.remotePath
+                        source is UsbFileHolder && destHolder is UsbFileHolder -> destHolder.usbPath
+                        else -> destHolder.uniquePath
                     }
-                    val sourcePathForNesting = if (source is RemoteFileHolder) {
-                        source.remotePath
-                    } else {
-                        source.uniquePath
+                    val sourcePathForNesting = when (source) {
+                        is RemoteFileHolder -> source.remotePath
+                        is UsbFileHolder -> source.usbPath
+                        else -> source.uniquePath
                     }
                     if (!hasInvalidNesting && destPath.startsWith(sourcePathForNesting)) {
                         hasInvalidNesting = true
@@ -414,6 +445,12 @@ class CopyTask(
                     counter++
                 }
             }
+            is UsbFileHolder -> {
+                while (destHolder.volume.exists(joinUsbPath(destHolder.usbPath, candidate))) {
+                    candidate = "$folderName (copy $counter)"
+                    counter++
+                }
+            }
         }
         return candidate
     }
@@ -483,6 +520,19 @@ class CopyTask(
             is LocalFileHolder -> deleteLocalSources()
             is ZipFileHolder -> deleteZipSources(sample)
             is RemoteFileHolder -> deleteRemoteSources()
+            is UsbFileHolder -> deleteUsbSources()
+        }
+    }
+
+    private fun deleteUsbSources() {
+        sourceFiles.forEach { content ->
+            val usb = content as UsbFileHolder
+            if (hasUnfinishedItems(usb)) return@forEach
+            try {
+                usb.volume.deleteRecursive(usb.usbPath)
+            } catch (e: Exception) {
+                logger.logError(e)
+            }
         }
     }
 
@@ -512,7 +562,13 @@ class CopyTask(
                     .getOrDefault(targetFile.absolutePath == local.file.absolutePath)
             }
             if (!isMovedOntoSelf && local.file.exists()) {
-                val deleted = local.file.deleteRecursively()
+                var deleted = false
+                if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(local.file)) {
+                    deleted = local.file.deleteRecursively()
+                }
+                if (!deleted && com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(local.file)) {
+                    deleted = com.techflyers.compose.file.explorer.saf.SafStorageManager.delete(local.file, promptIfNeeded = true)
+                }
                 if (!deleted && ShizukuManager.isPrivileged) {
                     ShizukuManager.delete(local.uniquePath)
                 }
@@ -523,7 +579,13 @@ class CopyTask(
         sourceFiles.forEach { content ->
             val file = (content as LocalFileHolder).file
             if (file.exists() && file.walkTopDown().none { it.isFile }) {
-                var deleted = file.deleteRecursively()
+                var deleted = false
+                if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(file)) {
+                    deleted = file.deleteRecursively()
+                }
+                if (!deleted && com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(file)) {
+                    deleted = com.techflyers.compose.file.explorer.saf.SafStorageManager.delete(file, promptIfNeeded = true)
+                }
                 if (!deleted && ShizukuManager.isPrivileged) {
                     ShizukuManager.delete(file.absolutePath)
                 }
@@ -531,9 +593,19 @@ class CopyTask(
         }
     }
 
+    /** True when any item copied from [source] (itself or anything under it) did not succeed, so it must not be deleted. */
+    private fun hasUnfinishedItems(source: ContentHolder): Boolean {
+        val root = source.uniquePath.trimEnd('/')
+        return pendingFiles.any { item ->
+            val path = item.content.uniquePath
+            item.status != TaskContentStatus.SUCCESS && (path == root || path.startsWith("$root/"))
+        }
+    }
+
     private fun deleteShizukuSources() {
         sourceFiles.forEach { content ->
             val shizuku = content as ShizukuFileHolder
+            if (hasUnfinishedItems(shizuku)) return@forEach
             try {
                 ShizukuManager.delete(shizuku.uniquePath)
             } catch (e: Exception) {
@@ -572,25 +644,47 @@ class CopyTask(
                 sample.zipTree.invalidate()
             } else {
                 val pwd = sample.zipTree.password
-                val zipFile = if (pwd.isNullOrEmpty()) {
-                    ZipFile(sourceFile)
-                } else {
-                    ZipFile(sourceFile, pwd.toCharArray())
-                }
-                zipFile.use { zip ->
-                    if (successfulPaths.isNotEmpty()) {
-                        zip.removeFiles(successfulPaths)
+                val useSafForZip = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(sourceFile)
+                val targetZipTarget = if (useSafForZip) {
+                    File(globalClass.cleanOnExitDir.file, "del_zip_${UUID.randomUUID()}_${sourceFile.name}").also {
+                        sourceFile.copyTo(it, overwrite = true)
                     }
-
-                    // Remove empty directories
-                    sourceFiles.forEach { src ->
-                        val zipSrc = src as ZipFileHolder
-                        val hasFiles = zipSrc.node.listFilesAndEmptyDirs().any { !it.isDirectory }
-                        if (!hasFiles) {
-                            try {
-                                zip.removeFile(zipSrc.node.path)
-                            } catch (_: Exception) {}
+                } else {
+                    sourceFile
+                }
+                try {
+                    val zipFile = if (pwd.isNullOrEmpty()) {
+                        ZipFile(targetZipTarget)
+                    } else {
+                        ZipFile(targetZipTarget, pwd.toCharArray())
+                    }
+                    zipFile.use { zip ->
+                        if (successfulPaths.isNotEmpty()) {
+                            zip.removeFiles(successfulPaths)
                         }
+
+                        // Remove empty directories
+                        sourceFiles.forEach { src ->
+                            val zipSrc = src as ZipFileHolder
+                            val hasFiles = zipSrc.node.listFilesAndEmptyDirs().any { !it.isDirectory }
+                            if (!hasFiles) {
+                                try {
+                                    zip.removeFile(zipSrc.node.path)
+                                } catch (_: Exception) {}
+                            }
+                        }
+                    }
+                    if (useSafForZip) {
+                        com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                            source = targetZipTarget,
+                            destination = sourceFile,
+                            overwrite = true,
+                            promptIfNeeded = true
+                        )
+                    }
+                } finally {
+                    if (useSafForZip) {
+                        targetZipTarget.delete()
                     }
                 }
                 sample.zipTree.invalidate()
@@ -604,6 +698,7 @@ class CopyTask(
     private fun deleteRemoteSources() {
         sourceFiles.forEach { content ->
             val remote = content as RemoteFileHolder
+            if (hasUnfinishedItems(remote)) return@forEach
             try {
                 remote.client.deleteRecursive(remote.remotePath, remote.isFolder)
             } catch (e: Exception) {
@@ -619,6 +714,30 @@ class CopyTask(
         preparePendingFiles(sourcePath)
 
         if (progressMonitor.status == TaskStatus.FAILED) return
+
+        if (com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationHolder.file)) {
+            if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.ensureSafGrantBlocking(destinationHolder.file)) {
+                markAsFailed(
+                    com.techflyers.compose.file.explorer.common.FileOperationError.diagnosePathError(
+                        targetFile = destinationHolder.file
+                    )
+                )
+                return
+            }
+        }
+        if (deleteSourceFiles) {
+            val firstLocalSource = (sourceFiles.firstOrNull() as? LocalFileHolder)?.file
+            if (firstLocalSource != null && com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(firstLocalSource)) {
+                if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.ensureSafGrantBlocking(firstLocalSource)) {
+                    markAsFailed(
+                        com.techflyers.compose.file.explorer.common.FileOperationError.diagnosePathError(
+                            targetFile = firstLocalSource
+                        )
+                    )
+                    return
+                }
+            }
+        }
 
         val totalBytes = pendingFiles.sumOf { item ->
             if (item.content is LocalFileHolder && (item.content as LocalFileHolder).file.isFile) {
@@ -755,9 +874,23 @@ class CopyTask(
             }
             return false
         }
+
+        if (com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destination)) {
+            return com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                source = source,
+                destination = destination,
+                overwrite = overwrite,
+                promptIfNeeded = true,
+                isAborted = { aborted },
+                onBytesCopied = onBytesCopied
+            )
+        }
+
         if (destination.exists()) {
             if (!overwrite) return false
-            destination.delete()
+            if (!destination.delete() && com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(destination)) {
+                com.techflyers.compose.file.explorer.saf.SafStorageManager.delete(destination, promptIfNeeded = true)
+            }
         }
         destination.parentFile?.mkdirs()
 
@@ -793,8 +926,18 @@ class CopyTask(
             true
         } catch (e: Exception) {
             lastOperationException = e
-            logger.logError(e)
             try { destination.delete() } catch (_: Exception) {}
+            if (com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(destination)) {
+                return com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                    source = source,
+                    destination = destination,
+                    overwrite = overwrite,
+                    promptIfNeeded = true,
+                    isAborted = { aborted },
+                    onBytesCopied = onBytesCopied
+                )
+            }
+            logger.logError(e)
             false
         }
     }
@@ -816,12 +959,35 @@ class CopyTask(
                     }
                     return false
                 }
-                destination.parentFile?.mkdirs()
+                val destRequiresSaf = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destination)
+                if (destRequiresSaf) {
+                    destination.parentFile?.let {
+                        com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(it, promptIfNeeded = true)
+                    }
+                } else {
+                    destination.parentFile?.mkdirs()
+                }
                 if (destination.parentFile?.exists() != true && ShizukuManager.isPrivileged) {
                     ShizukuManager.createDirectory(destination.parentFile?.absolutePath ?: "")
                 }
                 if (deleteSourceFiles) {
-                    if (!canPerformAtomicFileMove) {
+                    val srcRequiresSaf = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(source)
+                    if ((srcRequiresSaf || destRequiresSaf) &&
+                        com.techflyers.compose.file.explorer.saf.SafStorageManager.isSameVolume(source, destination)
+                    ) {
+                        if (com.techflyers.compose.file.explorer.saf.SafStorageManager.move(
+                                source = source,
+                                destination = destination,
+                                overwrite = overwrite,
+                                promptIfNeeded = true
+                            )
+                        ) {
+                            onBytesCopied(source.length())
+                            return true
+                        }
+                        return streamCopy(source, destination, overwrite, onBytesCopied)
+                    }
+                    if (srcRequiresSaf || destRequiresSaf || !canPerformAtomicFileMove) {
                         // Fallback to copy only - deletion will be handled by performSourceDeletion()
                         streamCopy(source, destination, overwrite, onBytesCopied)
                     } else {
@@ -848,7 +1014,7 @@ class CopyTask(
                 }
             } else {
                 var dirCreated = destination.exists() && destination.isDirectory
-                if (!dirCreated) {
+                if (!dirCreated && !com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destination)) {
                     try {
                         Files.createDirectories(destination.toPath())
                         dirCreated = true
@@ -856,6 +1022,12 @@ class CopyTask(
                         lastOperationException = e
                         dirCreated = destination.mkdirs() || destination.exists()
                     }
+                }
+                if (!dirCreated && com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(destination)) {
+                    dirCreated = com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(
+                        directory = destination,
+                        promptIfNeeded = true
+                    )
                 }
                 if (!dirCreated && ShizukuManager.isPrivileged) {
                     dirCreated = ShizukuManager.createDirectory(destination.absolutePath)
@@ -1444,12 +1616,20 @@ class CopyTask(
                         .distinct()
 
                     // Staging in destination directory enables atomic same-filesystem renameTo()
-                    val tempExtractDir = File(
-                        destinationHolder.file,
-                        ".prism_tmp_${UUID.randomUUID()}"
-                    ).let {
-                        if (it.mkdirs()) it
-                        else File(globalClass.cleanOnExitDir.file, "extract_${UUID.randomUUID()}").apply { mkdirs() }
+                    val destNeedsSaf = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationHolder.file)
+                    if (destNeedsSaf) {
+                        com.techflyers.compose.file.explorer.saf.SafStorageManager.ensureSafGrantBlocking(destinationHolder.file)
+                    }
+                    val tempExtractDir = if (destNeedsSaf) {
+                        File(globalClass.cleanOnExitDir.file, "extract_${UUID.randomUUID()}").apply { mkdirs() }
+                    } else {
+                        File(
+                            destinationHolder.file,
+                            ".prism_tmp_${UUID.randomUUID()}"
+                        ).let {
+                            if (it.mkdirs()) it
+                            else File(globalClass.cleanOnExitDir.file, "extract_${UUID.randomUUID()}").apply { mkdirs() }
+                        }
                     }
 
                     try {
@@ -1472,23 +1652,37 @@ class CopyTask(
                             updateProgress(index, sourceHolder.displayName)
 
                             if (sourceHolder.isFolder) {
-                                destinationFile.mkdirs()
-                                if (!destinationFile.exists() && ShizukuManager.isPrivileged) {
-                                    ShizukuManager.createDirectory(destinationFile.absolutePath)
+                                var dirCreated = false
+                                if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationFile)) {
+                                    dirCreated = destinationFile.mkdirs() || destinationFile.exists()
                                 }
-                                item.status = if (destinationFile.exists()) TaskContentStatus.SUCCESS
+                                if (!dirCreated && com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(destinationFile)) {
+                                    dirCreated = com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(destinationFile, promptIfNeeded = true)
+                                }
+                                if (!dirCreated && !destinationFile.exists() && ShizukuManager.isPrivileged) {
+                                    dirCreated = ShizukuManager.createDirectory(destinationFile.absolutePath)
+                                }
+                                item.status = if (dirCreated || destinationFile.exists()) TaskContentStatus.SUCCESS
                                 else TaskContentStatus.FAILED
                             } else {
-                                destinationFile.parentFile?.mkdirs()
+                                if (com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationFile)) {
+                                    destinationFile.parentFile?.let {
+                                        com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(it, promptIfNeeded = true)
+                                    }
+                                } else {
+                                    destinationFile.parentFile?.mkdirs()
+                                }
                                 if (destinationFile.parentFile?.exists() != true && ShizukuManager.isPrivileged) {
                                     ShizukuManager.createDirectory(destinationFile.parentFile?.absolutePath ?: "")
                                 }
                                 val extractedFile = File(tempExtractDir, sourceHolder.node.path)
                                 if (extractedFile.exists()) {
                                     if (destinationFile.exists() && item.status == TaskContentStatus.REPLACE) {
-                                        destinationFile.delete()
+                                        if (!destinationFile.delete() && com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(destinationFile)) {
+                                            com.techflyers.compose.file.explorer.saf.SafStorageManager.delete(destinationFile, promptIfNeeded = true)
+                                        }
                                     }
-                                    val moved = extractedFile.renameTo(destinationFile) ||
+                                    val moved = (!destNeedsSaf && extractedFile.renameTo(destinationFile)) ||
                                             copyAndMoveFile(extractedFile, destinationFile)
                                     item.status = if (moved && destinationFile.exists()) TaskContentStatus.SUCCESS
                                     else TaskContentStatus.FAILED
@@ -1557,11 +1751,35 @@ class CopyTask(
     }
 
     private fun copyAndMoveFile(source: File, destination: File): Boolean {
+        if (com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destination)) {
+            if (com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                    source = source,
+                    destination = destination,
+                    overwrite = true,
+                    promptIfNeeded = true
+                )
+            ) {
+                source.delete()
+                return true
+            }
+        }
         return try {
             source.copyTo(destination, overwrite = true)
             source.delete()
             true
         } catch (e: Exception) {
+            if (com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(destination)) {
+                val copied = com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                    source = source,
+                    destination = destination,
+                    overwrite = true,
+                    promptIfNeeded = true
+                )
+                if (copied) {
+                    source.delete()
+                    return true
+                }
+            }
             if (ShizukuManager.isPrivileged) {
                 val copied = ShizukuManager.copy(source.absolutePath, destination.absolutePath)
                 if (copied) {
@@ -1582,15 +1800,37 @@ class CopyTask(
     ): Boolean {
         return try {
             if (sourceHolder.isFile()) {
-                destinationFile.parentFile?.mkdirs()
-                sourceZip.getInputStream(sourceZip.getFileHeader(sourceHolder.node.path))
-                    .use { input ->
-                        destinationFile.outputStream().use { output ->
-                            input.copyTo(output)
-                        }
+                val useSaf = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationFile)
+                if (useSaf) {
+                    destinationFile.parentFile?.let {
+                        com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(it, promptIfNeeded = true)
                     }
+                    sourceZip.getInputStream(sourceZip.getFileHeader(sourceHolder.node.path))
+                        .use { input ->
+                            val out = com.techflyers.compose.file.explorer.saf.SafStorageManager.openFileOutputStream(
+                                file = destinationFile,
+                                overwrite = true,
+                                promptIfNeeded = true
+                            ) ?: return false
+                            out.use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                } else {
+                    destinationFile.parentFile?.mkdirs()
+                    sourceZip.getInputStream(sourceZip.getFileHeader(sourceHolder.node.path))
+                        .use { input ->
+                            destinationFile.outputStream().use { output ->
+                                input.copyTo(output)
+                            }
+                        }
+                }
             } else {
-                destinationFile.mkdirs()
+                if (com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationFile)) {
+                    com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(destinationFile, promptIfNeeded = true)
+                } else {
+                    destinationFile.mkdirs() || destinationFile.exists()
+                }
             }
             true
         } catch (e: Exception) {
@@ -1828,6 +2068,8 @@ class CopyTask(
 
             is RemoteFileHolder -> collectRemoteItems(startFile, renamedName)
 
+            is UsbFileHolder -> collectUsbItems(startFile, renamedName)
+
             else -> emptyList()
         }
     }
@@ -1906,6 +2148,16 @@ class CopyTask(
         if (progressMonitor.status == TaskStatus.FAILED) return
         prepareCopyProgress()
 
+        val destRequiresSaf = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationHolder.file)
+        if (destRequiresSaf && !com.techflyers.compose.file.explorer.saf.SafStorageManager.ensureSafGrantBlocking(destinationHolder.file)) {
+            markAsFailed(
+                com.techflyers.compose.file.explorer.common.FileOperationError.diagnosePathError(
+                    targetFile = destinationHolder.file
+                )
+            )
+            return
+        }
+
         pendingFiles.forEachIndexed { index, item ->
             if (!prepareItem(index, item)) return
             val source = item.content as ShizukuFileHolder
@@ -1920,12 +2172,33 @@ class CopyTask(
                 TaskContentStatus.PENDING, TaskContentStatus.REPLACE -> {
                     item.status = try {
                         if (source.isFolder) {
-                            destinationFile.mkdirs()
+                            val created = if (destRequiresSaf) {
+                                com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(destinationFile, promptIfNeeded = true)
+                            } else {
+                                destinationFile.mkdirs() || destinationFile.exists()
+                            }
+                            if (created) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
                         } else {
-                            destinationFile.parentFile?.mkdirs()
-                            ShizukuManager.copyToLocal(source.uniquePath, destinationFile)
+                            if (destRequiresSaf) {
+                                val temp = File(globalClass.cleanOnExitDir.file, "shizuku_local_${UUID.randomUUID()}")
+                                try {
+                                    ShizukuManager.copyToLocal(source.uniquePath, temp)
+                                    val copied = com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                                        source = temp,
+                                        destination = destinationFile,
+                                        overwrite = true,
+                                        promptIfNeeded = true
+                                    )
+                                    if (copied) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                                } finally {
+                                    temp.delete()
+                                }
+                            } else {
+                                destinationFile.parentFile?.mkdirs()
+                                ShizukuManager.copyToLocal(source.uniquePath, destinationFile)
+                                TaskContentStatus.SUCCESS
+                            }
                         }
-                        TaskContentStatus.SUCCESS
                     } catch (e: Exception) {
                         logger.logError(e)
                         TaskContentStatus.FAILED
@@ -2060,6 +2333,16 @@ class CopyTask(
         if (progressMonitor.status == TaskStatus.FAILED) return
         prepareCopyProgress()
 
+        val destRequiresSaf = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationHolder.file)
+        if (destRequiresSaf && !com.techflyers.compose.file.explorer.saf.SafStorageManager.ensureSafGrantBlocking(destinationHolder.file)) {
+            markAsFailed(
+                com.techflyers.compose.file.explorer.common.FileOperationError.diagnosePathError(
+                    targetFile = destinationHolder.file
+                )
+            )
+            return
+        }
+
         pendingFiles.forEachIndexed { index, item ->
             if (!prepareItem(index, item)) return
             val source = item.content as RemoteFileHolder
@@ -2075,19 +2358,47 @@ class CopyTask(
                 TaskContentStatus.PENDING, TaskContentStatus.REPLACE, TaskContentStatus.AUTO_RENAME -> {
                     item.status = try {
                         if (source.isFolder) {
-                            destinationFile.mkdirs()
+                            val created = if (destRequiresSaf) {
+                                com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(destinationFile, promptIfNeeded = true)
+                            } else {
+                                destinationFile.mkdirs() || destinationFile.exists()
+                            }
+                            if (created) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
                         } else {
-                            destinationFile.parentFile?.mkdirs()
-                            source.client.downloadFile(
-                                source.remotePath,
-                                destinationFile.absolutePath
-                            ) { byteProgress ->
-                                val base = (index.toFloat() / pendingFiles.size)
-                                val span = 1f / pendingFiles.size
-                                progressMonitor.progress = (base + (span * byteProgress.toFloat())).coerceIn(0f, 1f)
+                            if (destRequiresSaf) {
+                                val temp = File(globalClass.cleanOnExitDir.file, "remote_local_${UUID.randomUUID()}")
+                                try {
+                                    source.client.downloadFile(
+                                        source.remotePath,
+                                        temp.absolutePath
+                                    ) { byteProgress ->
+                                        val base = (index.toFloat() / pendingFiles.size)
+                                        val span = 1f / pendingFiles.size
+                                        progressMonitor.progress = (base + (span * byteProgress.toFloat())).coerceIn(0f, 1f)
+                                    }
+                                    val copied = com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                                        source = temp,
+                                        destination = destinationFile,
+                                        overwrite = true,
+                                        promptIfNeeded = true
+                                    )
+                                    if (copied) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                                } finally {
+                                    temp.delete()
+                                }
+                            } else {
+                                destinationFile.parentFile?.mkdirs()
+                                source.client.downloadFile(
+                                    source.remotePath,
+                                    destinationFile.absolutePath
+                                ) { byteProgress ->
+                                    val base = (index.toFloat() / pendingFiles.size)
+                                    val span = 1f / pendingFiles.size
+                                    progressMonitor.progress = (base + (span * byteProgress.toFloat())).coerceIn(0f, 1f)
+                                }
+                                TaskContentStatus.SUCCESS
                             }
                         }
-                        TaskContentStatus.SUCCESS
                     } catch (e: Exception) {
                         logger.logError(e)
                         TaskContentStatus.FAILED
@@ -2400,6 +2711,662 @@ class CopyTask(
             destinationHolder.zipTree.prepare()
         } catch (e: Exception) {
             throw RuntimeException(globalClass.getString(R.string.failed_to_copy_files_to_zip), e)
+        }
+    }
+
+    private fun joinUsbPath(base: String, relative: String): String {
+        val cleanBase = UsbPartitionVolume.normalizeUsbPath(base)
+        val cleanRel = relative.trim('/').replace('\\', '/')
+        if (cleanRel.isEmpty()) return cleanBase
+        return if (cleanBase == "/") "/$cleanRel" else "$cleanBase/$cleanRel"
+    }
+
+    private fun getUniqueUsbPath(vol: UsbPartitionVolume, usbPath: String): String {
+        if (!vol.exists(usbPath)) return usbPath
+        val parent = usbPath.substringBeforeLast('/', "").ifEmpty { "/" }
+        val name = usbPath.substringAfterLast('/')
+        val nameWithoutExt = name.substringBeforeLast('.', name)
+        val ext = if (name.contains('.')) ".${name.substringAfterLast('.')}" else ""
+        var counter = 1
+        var candidate = joinUsbPath(parent, "$nameWithoutExt ($counter)$ext")
+        while (vol.exists(candidate)) {
+            counter++
+            candidate = joinUsbPath(parent, "$nameWithoutExt ($counter)$ext")
+        }
+        return candidate
+    }
+
+    private fun collectUsbItems(
+        start: UsbFileHolder,
+        relativeRoot: String
+    ): List<TaskContentItem> {
+        val result = mutableListOf<TaskContentItem>()
+        fun walk(holder: UsbFileHolder, relative: String) {
+            result.add(
+                TaskContentItem(
+                    content = holder,
+                    relativePath = relative,
+                    status = TaskContentStatus.PENDING,
+                    rootFolderName = relativeRoot
+                )
+            )
+            if (holder.isFolder) {
+                holder.volume.listDir(holder.usbPath).forEach { entry ->
+                    val childPath = joinUsbPath(holder.usbPath, entry.name)
+                    val childHolder = UsbFileHolder(
+                        volume = holder.volume,
+                        rawPath = childPath,
+                        cachedIsDir = entry.isDirectory,
+                        cachedSize = entry.size,
+                        cachedLastModified = entry.lastModifiedMs,
+                        cachedIsHidden = entry.isHidden
+                    )
+                    val childRel = if (relative.isEmpty()) entry.name else "$relative/${entry.name}"
+                    walk(childHolder, childRel)
+                }
+            }
+        }
+        walk(start, relativeRoot)
+        return result
+    }
+
+    private fun checkUsbWritable(vol: UsbPartitionVolume): Boolean {
+        if (!vol.isMounted) {
+            markAsFailed("USB drive is disconnected")
+            return false
+        }
+        if (vol.isReadOnly) {
+            markAsFailed("USB drive (${vol.fileSystemType.displayName}) is mounted read-only")
+            return false
+        }
+        return true
+    }
+
+    private fun copyToUsbFiles(sourcePath: String, destinationHolder: UsbFileHolder) {
+        if (!checkUsbWritable(destinationHolder.volume)) return
+        progressMonitor.processName = globalClass.resources.getString(R.string.counting_files)
+        preparePendingFiles(sourcePath)
+        if (progressMonitor.status == TaskStatus.FAILED) return
+        prepareCopyProgress()
+
+        val destVol = destinationHolder.volume
+        pendingFiles.forEachIndexed { index, item ->
+            if (!prepareItem(index, item)) return
+            val source = item.content
+            var destPath = joinUsbPath(destinationHolder.usbPath, item.relativePath)
+
+            if (item.status == TaskContentStatus.PENDING) {
+                val conflictExists = !source.isFolder && destVol.exists(destPath)
+                if (conflictExists && !handleConflict(item)) return
+            }
+            if (item.status == TaskContentStatus.AUTO_RENAME && destVol.exists(destPath)) {
+                destPath = getUniqueUsbPath(destVol, destPath)
+            }
+            when (item.status) {
+                TaskContentStatus.PENDING, TaskContentStatus.REPLACE, TaskContentStatus.AUTO_RENAME -> {
+                    item.status = try {
+                        if (source.isFolder) {
+                            if (destVol.mkdirs(destPath)) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                        } else {
+                            if (item.status == TaskContentStatus.REPLACE && destVol.exists(destPath)) {
+                                destVol.deleteRecursive(destPath)
+                            }
+                            val totalBytes = source.size.coerceAtLeast(1L)
+                            val base = index.toFloat() / pendingFiles.size
+                            val span = 1f / pendingFiles.size
+                            val ok = when (source) {
+                                is LocalFileHolder -> {
+                                    source.file.inputStream().use { inp ->
+                                        destVol.writeFromStream(
+                                            path = destPath,
+                                            input = inp,
+                                            overwrite = true,
+                                            isAborted = { aborted },
+                                            onBytesWritten = { written ->
+                                                val frac = (written.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                                progressMonitor.progress = (base + span * frac).coerceIn(0f, 1f)
+                                            }
+                                        )
+                                    }
+                                }
+                                is RemoteFileHolder -> {
+                                    val temp = source.downloadToCache()
+                                    try {
+                                        temp.file.inputStream().use { inp ->
+                                            destVol.writeFromStream(
+                                                path = destPath,
+                                                input = inp,
+                                                overwrite = true,
+                                                isAborted = { aborted },
+                                                onBytesWritten = { written ->
+                                                    val frac = (written.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                                    progressMonitor.progress = (base + span * frac).coerceIn(0f, 1f)
+                                                }
+                                            )
+                                        }
+                                    } finally {
+                                        temp.file.delete()
+                                    }
+                                }
+                                is ShizukuFileHolder -> {
+                                    val temp = File(globalClass.cleanOnExitDir.file, "shizuku_usb_${UUID.randomUUID()}")
+                                    try {
+                                        ShizukuManager.copyToLocal(source.uniquePath, temp)
+                                        temp.inputStream().use { inp ->
+                                            destVol.writeFromStream(
+                                                path = destPath,
+                                                input = inp,
+                                                overwrite = true,
+                                                isAborted = { aborted }
+                                            )
+                                        }
+                                    } finally {
+                                        temp.delete()
+                                    }
+                                }
+                                else -> false
+                            }
+                            if (ok) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                        }
+                    } catch (e: Exception) {
+                        lastOperationException = e
+                        logger.logError(e)
+                        TaskContentStatus.FAILED
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    private fun copyUsbFilesToLocal(sourcePath: String, destinationHolder: LocalFileHolder) {
+        progressMonitor.processName = globalClass.resources.getString(R.string.counting_files)
+        preparePendingFiles(sourcePath)
+        if (progressMonitor.status == TaskStatus.FAILED) return
+        prepareCopyProgress()
+
+        val destRequiresSaf = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(destinationHolder.file)
+        if (destRequiresSaf && !com.techflyers.compose.file.explorer.saf.SafStorageManager.ensureSafGrantBlocking(destinationHolder.file)) {
+            markAsFailed(
+                com.techflyers.compose.file.explorer.common.FileOperationError.diagnosePathError(
+                    targetFile = destinationHolder.file
+                )
+            )
+            return
+        }
+
+        pendingFiles.forEachIndexed { index, item ->
+            if (!prepareItem(index, item)) return
+            val source = item.content as UsbFileHolder
+            var destinationFile = File(destinationHolder.file, item.relativePath)
+
+            if (item.status == TaskContentStatus.PENDING) {
+                val conflictExists = destinationFile.exists() && destinationFile.isFile
+                if (conflictExists && !handleConflict(item)) return
+            }
+            if (item.status == TaskContentStatus.AUTO_RENAME && destinationFile.exists()) {
+                destinationFile = getUniqueLocalFile(destinationFile)
+            }
+            when (item.status) {
+                TaskContentStatus.PENDING, TaskContentStatus.REPLACE, TaskContentStatus.AUTO_RENAME -> {
+                    item.status = try {
+                        if (source.isFolder) {
+                            val created = if (destRequiresSaf) {
+                                com.techflyers.compose.file.explorer.saf.SafStorageManager.mkdirs(destinationFile, promptIfNeeded = true)
+                            } else {
+                                destinationFile.mkdirs() || destinationFile.exists()
+                            }
+                            if (created) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                        } else {
+                            val totalBytes = source.size.coerceAtLeast(1L)
+                            val base = index.toFloat() / pendingFiles.size
+                            val span = 1f / pendingFiles.size
+                            if (destRequiresSaf) {
+                                val temp = File(globalClass.cleanOnExitDir.file, "usb_local_${UUID.randomUUID()}")
+                                try {
+                                    val readOk = source.volume.copyToLocalFile(
+                                        srcPath = source.usbPath,
+                                        destFile = temp,
+                                        isAborted = { aborted },
+                                        onBytesCopied = { copied ->
+                                            val frac = (copied.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                            progressMonitor.progress = (base + span * frac).coerceIn(0f, 1f)
+                                        }
+                                    )
+                                    val copied = readOk && com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                                        source = temp,
+                                        destination = destinationFile,
+                                        overwrite = true,
+                                        promptIfNeeded = true
+                                    )
+                                    if (copied) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                                } finally {
+                                    temp.delete()
+                                }
+                            } else {
+                                val ok = source.volume.copyToLocalFile(
+                                    srcPath = source.usbPath,
+                                    destFile = destinationFile,
+                                    isAborted = { aborted },
+                                    onBytesCopied = { copied ->
+                                        val frac = (copied.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                        progressMonitor.progress = (base + span * frac).coerceIn(0f, 1f)
+                                    }
+                                )
+                                if (ok && source.lastModified > 0L) {
+                                    runCatching { destinationFile.setLastModified(source.lastModified) }
+                                }
+                                if (ok) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                            }
+                        }
+                    } catch (e: Exception) {
+                        lastOperationException = e
+                        logger.logError(e)
+                        TaskContentStatus.FAILED
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    private fun copyUsbFilesToUsb(sourcePath: String, destinationHolder: UsbFileHolder) {
+        if (!checkUsbWritable(destinationHolder.volume)) return
+        val sample = sourceFiles.first() as UsbFileHolder
+        val sameVolume = sample.volume.volumeId == destinationHolder.volume.volumeId
+        if (sameVolume && deleteSourceFiles) {
+            moveUsbSameVolume(destinationHolder)
+            return
+        }
+
+        progressMonitor.processName = globalClass.resources.getString(R.string.counting_files)
+        preparePendingFiles(sourcePath)
+        if (progressMonitor.status == TaskStatus.FAILED) return
+        prepareCopyProgress()
+
+        val destVol = destinationHolder.volume
+        pendingFiles.forEachIndexed { index, item ->
+            if (!prepareItem(index, item)) return
+            val source = item.content as UsbFileHolder
+            var destPath = joinUsbPath(destinationHolder.usbPath, item.relativePath)
+
+            if (item.status == TaskContentStatus.PENDING) {
+                val conflictExists = !source.isFolder && destVol.exists(destPath)
+                if (conflictExists && !handleConflict(item)) return
+            }
+            if (item.status == TaskContentStatus.AUTO_RENAME && destVol.exists(destPath)) {
+                destPath = getUniqueUsbPath(destVol, destPath)
+            }
+            when (item.status) {
+                TaskContentStatus.PENDING, TaskContentStatus.REPLACE, TaskContentStatus.AUTO_RENAME -> {
+                    item.status = try {
+                        if (source.isFolder) {
+                            if (destVol.mkdirs(destPath)) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                        } else {
+                            if (item.status == TaskContentStatus.REPLACE && destVol.exists(destPath)) {
+                                destVol.deleteRecursive(destPath)
+                            }
+                            val totalBytes = source.size.coerceAtLeast(1L)
+                            val base = index.toFloat() / pendingFiles.size
+                            val span = 1f / pendingFiles.size
+                            val temp = File(globalClass.cleanOnExitDir.file, "usb_usb_${UUID.randomUUID()}")
+                            try {
+                                val readOk = source.volume.copyToLocalFile(
+                                    srcPath = source.usbPath,
+                                    destFile = temp,
+                                    isAborted = { aborted },
+                                    onBytesCopied = { copied ->
+                                        val frac = (copied.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                        progressMonitor.progress = (base + span * 0.5f * frac).coerceIn(0f, 1f)
+                                    }
+                                )
+                                val ok = readOk && temp.inputStream().use { inp ->
+                                    destVol.writeFromStream(
+                                        path = destPath,
+                                        input = inp,
+                                        overwrite = true,
+                                        isAborted = { aborted },
+                                        onBytesWritten = { written ->
+                                            val frac = (written.toFloat() / totalBytes).coerceIn(0f, 1f)
+                                            progressMonitor.progress = (base + span * (0.5f + 0.5f * frac)).coerceIn(0f, 1f)
+                                        }
+                                    )
+                                }
+                                if (ok) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                            } finally {
+                                temp.delete()
+                            }
+                        }
+                    } catch (e: Exception) {
+                        lastOperationException = e
+                        logger.logError(e)
+                        TaskContentStatus.FAILED
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    private fun moveUsbSameVolume(destinationHolder: UsbFileHolder) {
+        skippedSourceDeletion = true
+        val destVol = destinationHolder.volume
+        var hasInvalidNesting = false
+        if (pendingFiles.isEmpty()) {
+            sourceFiles.forEach { source ->
+                val usbSource = source as UsbFileHolder
+                val srcPath = usbSource.usbPath
+                val dstDir = destinationHolder.usbPath
+                if (usbSource.isFolder && (dstDir == srcPath || dstDir.startsWith("$srcPath/"))) {
+                    hasInvalidNesting = true
+                } else {
+                    pendingFiles.add(
+                        TaskContentItem(
+                            content = source,
+                            relativePath = customTargetNames[source.uniquePath] ?: source.displayName,
+                            status = TaskContentStatus.PENDING
+                        )
+                    )
+                }
+            }
+            if (hasInvalidNesting) {
+                markAsFailed(globalClass.getString(R.string.some_files_are_moved_into_their_subdirectories_those_will_be_excluded))
+                return
+            }
+        }
+
+        progressMonitor.apply {
+            totalContent = pendingFiles.size
+            processName = globalClass.resources.getString(R.string.moving)
+        }
+
+        pendingFiles.forEachIndexed { index, item ->
+            if (!prepareItem(index, item)) return
+            val source = item.content as UsbFileHolder
+            var destPath = joinUsbPath(destinationHolder.usbPath, item.relativePath)
+            if (source.usbPath == destPath) {
+                item.status = TaskContentStatus.SUCCESS
+                return@forEachIndexed
+            }
+            if (item.status == TaskContentStatus.PENDING) {
+                val conflictExists = destVol.exists(destPath) && !source.isFolder
+                if (conflictExists && !handleConflict(item)) return
+            }
+            if (item.status == TaskContentStatus.AUTO_RENAME && destVol.exists(destPath)) {
+                destPath = getUniqueUsbPath(destVol, destPath)
+            }
+            when (item.status) {
+                TaskContentStatus.PENDING, TaskContentStatus.REPLACE, TaskContentStatus.AUTO_RENAME -> {
+                    item.status = try {
+                        if (item.status == TaskContentStatus.REPLACE && destVol.exists(destPath)) {
+                            destVol.deleteRecursive(destPath)
+                        }
+                        if (destVol.rename(source.usbPath, destPath)) {
+                            destVol.sync()
+                            TaskContentStatus.SUCCESS
+                        } else {
+                            TaskContentStatus.FAILED
+                        }
+                    } catch (e: Exception) {
+                        lastOperationException = e
+                        logger.logError(e)
+                        TaskContentStatus.FAILED
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    private fun copyZipFilesToUsb(sourcePath: String, destinationHolder: UsbFileHolder) {
+        if (!checkUsbWritable(destinationHolder.volume)) return
+        progressMonitor.processName = globalClass.resources.getString(R.string.counting_files)
+        preparePendingFiles(sourcePath)
+        if (progressMonitor.status == TaskStatus.FAILED) return
+        prepareCopyProgress()
+
+        val firstHolder = sourceFiles.first() as ZipFileHolder
+        val zipTree = firstHolder.zipTree
+        val sourceFile = zipTree.source.file
+        val destVol = destinationHolder.volume
+        val tempExtractDir = File(globalClass.cleanOnExitDir.file, "zip-usb-${UUID.randomUUID()}").apply { mkdirs() }
+
+        try {
+            pendingFiles.forEachIndexed { index, item ->
+                if (!prepareItem(index, item)) return
+                val sourceHolder = item.content as ZipFileHolder
+                val destPath = joinUsbPath(destinationHolder.usbPath, item.relativePath)
+                if (item.status == TaskContentStatus.PENDING) {
+                    val conflictExists = sourceHolder.isFile() && destVol.exists(destPath)
+                    if (conflictExists && !handleConflict(item)) return
+                }
+            }
+
+            val activeItems = pendingFiles.filter {
+                it.status == TaskContentStatus.PENDING ||
+                    it.status == TaskContentStatus.REPLACE ||
+                    it.status == TaskContentStatus.AUTO_RENAME
+            }
+            if (activeItems.isNotEmpty()) {
+                val isNative = ArchiveManager.isNativeArchivePath(sourceFile.name) ||
+                    ArchiveManager.isNativeArchive(sourceFile.extension)
+                if (isNative) {
+                    runBlocking {
+                        ArchiveManager.extractMembers(
+                            archivePath = zipTree.archivePathForNative,
+                            internalPaths = activeItems.map { (it.content as ZipFileHolder).node.path }.distinct(),
+                            destinationDir = tempExtractDir.absolutePath,
+                            password = zipTree.password
+                        )
+                    }
+                } else {
+                    val pwd = zipTree.password
+                    val zf = if (pwd.isNullOrEmpty()) ZipFile(sourceFile) else ZipFile(sourceFile, pwd.toCharArray())
+                    zf.use { zip ->
+                        for (item in activeItems) {
+                            val holder = item.content as ZipFileHolder
+                            if (!holder.isFolder) {
+                                zip.extractFile(holder.node.path, tempExtractDir.absolutePath)
+                            }
+                        }
+                    }
+                }
+
+                activeItems.forEachIndexed { index, item ->
+                    if (aborted) {
+                        progressMonitor.status = TaskStatus.PAUSED
+                        return
+                    }
+                    val sourceHolder = item.content as ZipFileHolder
+                    var destPath = joinUsbPath(destinationHolder.usbPath, item.relativePath)
+                    if (item.status == TaskContentStatus.AUTO_RENAME && destVol.exists(destPath)) {
+                        destPath = getUniqueUsbPath(destVol, destPath)
+                    }
+                    updateProgress(index, sourceHolder.displayName)
+                    item.status = try {
+                        if (sourceHolder.isFolder) {
+                            if (destVol.mkdirs(destPath)) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                        } else {
+                            if (item.status == TaskContentStatus.REPLACE && destVol.exists(destPath)) {
+                                destVol.deleteRecursive(destPath)
+                            }
+                            val extracted = File(tempExtractDir, sourceHolder.node.path)
+                            if (extracted.exists()) {
+                                val ok = extracted.inputStream().use { inp ->
+                                    destVol.writeFromStream(destPath, inp, overwrite = true, isAborted = { aborted })
+                                }
+                                if (ok) TaskContentStatus.SUCCESS else TaskContentStatus.FAILED
+                            } else {
+                                TaskContentStatus.FAILED
+                            }
+                        }
+                    } catch (e: Exception) {
+                        logger.logError(e)
+                        TaskContentStatus.FAILED
+                    }
+                }
+            }
+        } finally {
+            tempExtractDir.deleteRecursively()
+        }
+    }
+
+    private fun copyUsbFilesToZip(sourcePath: String, destinationHolder: ZipFileHolder) {
+        progressMonitor.processName = globalClass.resources.getString(R.string.counting_files)
+        preparePendingFiles(sourcePath)
+        if (progressMonitor.status == TaskStatus.FAILED) return
+        prepareCopyProgress()
+
+        try {
+            ZipFile(destinationHolder.zipTree.source.file).use { targetZipFile ->
+                pendingFiles.forEachIndexed { index, item ->
+                    if (!prepareItem(index, item)) return
+                    val source = item.content as UsbFileHolder
+                    val targetPath = createZipEntryPath(destinationHolder.node.path, item.relativePath)
+                    if (item.status == TaskContentStatus.PENDING) {
+                        val existingHeader = targetZipFile.getFileHeader(targetPath)
+                        val conflictExists = existingHeader != null && !existingHeader.isDirectory
+                        if (conflictExists && !handleConflict(item)) return
+                    }
+                    when (item.status) {
+                        TaskContentStatus.PENDING, TaskContentStatus.REPLACE -> {
+                            item.status = try {
+                                val params = ZipParameters().apply {
+                                    isOverrideExistingFilesInZip = item.status == TaskContentStatus.REPLACE
+                                    fileNameInZip = if (source.isFolder) "$targetPath/" else targetPath
+                                }
+                                if (source.isFolder) {
+                                    targetZipFile.addStream(ByteArrayInputStream(ByteArray(0)), params)
+                                    TaskContentStatus.SUCCESS
+                                } else {
+                                    val temp = File(globalClass.cleanOnExitDir.file, "usb-zip-${UUID.randomUUID()}")
+                                    try {
+                                        val readOk = source.volume.copyToLocalFile(source.usbPath, temp, isAborted = { aborted })
+                                        if (readOk) {
+                                            targetZipFile.addFile(temp, params)
+                                            TaskContentStatus.SUCCESS
+                                        } else {
+                                            TaskContentStatus.FAILED
+                                        }
+                                    } finally {
+                                        temp.delete()
+                                    }
+                                }
+                            } catch (e: Exception) {
+                                logger.logError(e)
+                                TaskContentStatus.FAILED
+                            }
+                        }
+                        else -> {}
+                    }
+                }
+            }
+            destinationHolder.zipTree.invalidate()
+            destinationHolder.zipTree.prepare()
+        } catch (e: Exception) {
+            throw RuntimeException(globalClass.getString(R.string.failed_to_copy_files_to_zip), e)
+        }
+    }
+
+    private fun copyUsbFilesToRemote(sourcePath: String, destinationHolder: RemoteFileHolder) {
+        progressMonitor.processName = globalClass.resources.getString(R.string.counting_files)
+        preparePendingFiles(sourcePath)
+        if (progressMonitor.status == TaskStatus.FAILED) return
+        prepareCopyProgress()
+
+        val client = destinationHolder.client
+        pendingFiles.forEachIndexed { index, item ->
+            if (!prepareItem(index, item)) return
+            val source = item.content as UsbFileHolder
+            var destPath = RemotePaths.join(destinationHolder.remotePath, item.relativePath)
+            if (item.status == TaskContentStatus.PENDING) {
+                val conflictExists = !source.isFolder && client.exists(destPath)
+                if (conflictExists && !handleConflict(item)) return
+            }
+            if (item.status == TaskContentStatus.AUTO_RENAME && client.exists(destPath)) {
+                destPath = getUniqueRemotePath(client, destPath)
+            }
+            when (item.status) {
+                TaskContentStatus.PENDING, TaskContentStatus.REPLACE, TaskContentStatus.AUTO_RENAME -> {
+                    item.status = try {
+                        if (source.isFolder) {
+                            client.ensureDirectory(destPath)
+                            TaskContentStatus.SUCCESS
+                        } else {
+                            if (item.status == TaskContentStatus.REPLACE && client.exists(destPath)) {
+                                client.delete(destPath, false)
+                            }
+                            client.ensureDirectory(RemotePaths.parent(destPath) ?: destinationHolder.remotePath)
+                            val temp = File(globalClass.cleanOnExitDir.file, "usb_remote_${UUID.randomUUID()}")
+                            try {
+                                val readOk = source.volume.copyToLocalFile(source.usbPath, temp, isAborted = { aborted })
+                                if (readOk) {
+                                    client.uploadFile(temp.absolutePath, destPath) { byteProgress ->
+                                        val base = index.toFloat() / pendingFiles.size
+                                        val span = 1f / pendingFiles.size
+                                        progressMonitor.progress = (base + span * byteProgress.toFloat()).coerceIn(0f, 1f)
+                                    }
+                                    TaskContentStatus.SUCCESS
+                                } else {
+                                    TaskContentStatus.FAILED
+                                }
+                            } finally {
+                                temp.delete()
+                            }
+                        }
+                    } catch (e: Exception) {
+                        logger.logError(e)
+                        TaskContentStatus.FAILED
+                    }
+                }
+                else -> {}
+            }
+        }
+    }
+
+    private fun copyUsbFilesToShizuku(sourcePath: String, destinationHolder: ShizukuFileHolder) {
+        progressMonitor.processName = globalClass.resources.getString(R.string.counting_files)
+        preparePendingFiles(sourcePath)
+        if (progressMonitor.status == TaskStatus.FAILED) return
+        prepareCopyProgress()
+
+        pendingFiles.forEachIndexed { index, item ->
+            if (!prepareItem(index, item)) return
+            val source = item.content as UsbFileHolder
+            val destPath = if (destinationHolder.uniquePath == "/") "/${item.relativePath}" else "${destinationHolder.uniquePath}/${item.relativePath}"
+            if (item.status == TaskContentStatus.PENDING) {
+                val conflictExists = !source.isFolder && ShizukuManager.exists(destPath)
+                if (conflictExists && !handleConflict(item)) return
+            }
+            when (item.status) {
+                TaskContentStatus.PENDING, TaskContentStatus.REPLACE -> {
+                    item.status = try {
+                        if (source.isFolder) {
+                            ShizukuManager.createDirectory(destPath)
+                            TaskContentStatus.SUCCESS
+                        } else {
+                            val parentDir = destPath.substringBeforeLast('/')
+                            if (parentDir.isNotEmpty()) ShizukuManager.createDirectory(parentDir)
+                            val temp = File(globalClass.cleanOnExitDir.file, "usb_shizuku_${UUID.randomUUID()}")
+                            try {
+                                val readOk = source.volume.copyToLocalFile(source.usbPath, temp, isAborted = { aborted })
+                                if (readOk) {
+                                    ShizukuManager.copyFromLocal(temp, destPath)
+                                    TaskContentStatus.SUCCESS
+                                } else {
+                                    TaskContentStatus.FAILED
+                                }
+                            } finally {
+                                temp.delete()
+                            }
+                        }
+                    } catch (e: Exception) {
+                        logger.logError(e)
+                        TaskContentStatus.FAILED
+                    }
+                }
+                else -> {}
+            }
         }
     }
 

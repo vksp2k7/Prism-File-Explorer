@@ -6,7 +6,9 @@ import android.content.Intent
 import android.content.pm.ShortcutInfo
 import android.content.pm.ShortcutManager
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.os.FileObserver
 import android.os.Looper
 import com.techflyers.compose.file.explorer.screen.main.tab.files.misc.FileSortingPrefs
 import androidx.compose.foundation.gestures.scrollBy
@@ -23,6 +25,7 @@ import androidx.core.content.FileProvider.getUriForFile
 import com.techflyers.compose.file.explorer.App.Companion.globalClass
 import com.techflyers.compose.file.explorer.App.Companion.logger
 import com.techflyers.compose.file.explorer.R
+import com.techflyers.compose.file.explorer.common.hasParent
 import com.techflyers.compose.file.explorer.common.emptyString
 import com.techflyers.compose.file.explorer.common.getMimeType
 import com.techflyers.compose.file.explorer.common.isNot
@@ -34,6 +37,7 @@ import com.techflyers.compose.file.explorer.screen.main.tab.Tab
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ContentHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.LocalFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.RemoteFileHolder
+import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.UsbFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.VirtualFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ZipFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.misc.FileListCategory
@@ -55,6 +59,7 @@ import com.reandroid.archive.ZipAlign
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
@@ -182,7 +187,6 @@ class FilesTab(
 
     private data class CachedFolderListing(
         val mtime: Long,
-        val childCount: Int,
         val foldersCount: Int,
         val filesCount: Int,
         val showHidden: Boolean,
@@ -264,9 +268,91 @@ class FilesTab(
     private var listingJob: Job? = null
     private val listingGeneration = AtomicLong(0L)
     private var lastKnownDirMtime: Long = -1L
-    private var lastKnownChildCount: Int = -1
+
+    // Auto-refresh: at most one observer per tab, only for the shown local folder while the tab is visible.
+    private var isTabVisible = false
+    private var folderObserver: FileObserver? = null
+    private var folderObserverPath: String? = null
+    private var folderChangeJob: Job? = null
+
+    @Synchronized
+    private fun startFolderObserver() {
+        val path = (activeFolder as? LocalFileHolder)?.uniquePath
+        val recycleBin = globalClass.recycleBinDir.uniquePath
+        if (!isTabVisible || path == null || path == recycleBin || path.hasParent(recycleBin)) {
+            stopFolderObserver()
+            return
+        }
+        if (path == folderObserverPath) return
+        stopFolderObserver()
+        val mask = FileObserver.CREATE or FileObserver.DELETE or FileObserver.MOVED_FROM or
+                FileObserver.MOVED_TO or FileObserver.CLOSE_WRITE
+        val observer = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            object : FileObserver(File(path), mask) {
+                override fun onEvent(event: Int, name: String?) = onFolderEvent(event and mask, path)
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            object : FileObserver(path, mask) {
+                override fun onEvent(event: Int, name: String?) = onFolderEvent(event and mask, path)
+            }
+        }
+        observer.startWatching()
+        folderObserver = observer
+        folderObserverPath = path
+    }
+
+    @Synchronized
+    private fun stopFolderObserver() {
+        folderObserver?.stopWatching()
+        folderObserver = null
+        folderObserverPath = null
+        folderChangeJob?.cancel()
+        folderChangeJob = null
+    }
+
+    @Synchronized
+    private fun onFolderEvent(event: Int, path: String) {
+        if (event == 0 || path != folderObserverPath) return
+        // Debounce bursts (downloads, copies) into one reload.
+        folderChangeJob?.cancel()
+        folderChangeJob = scope.launch {
+            delay(500)
+            val canReload = withContext(Dispatchers.Main) {
+                isTabVisible && !isLoading && selectedFiles.isEmpty() &&
+                        activeFolder.uniquePath == path &&
+                        globalClass.taskManager.runningTasks.isEmpty()
+            }
+            if (canReload) reloadFiles()
+        }
+    }
     private var lastKnownCategoryCount: Int = -1
     private var lastKnownCategoryMaxDate: Long = -1L
+
+    var selectedTimeFilter by mutableStateOf(TimeFilterOption.ALL)
+
+    val pinnedPaths = mutableStateListOf<String>().apply {
+        addAll(globalClass.preferencesManager.pinnedFilesInTabs)
+    }
+
+    fun isPinned(holder: ContentHolder): Boolean {
+        return pinnedPaths.contains(holder.uniquePath)
+    }
+
+    fun togglePin(holders: List<ContentHolder>) {
+        if (holders.isEmpty()) return
+        val allCurrentlyPinned = holders.all { isPinned(it) }
+        holders.forEach { item ->
+            if (allCurrentlyPinned) {
+                pinnedPaths.remove(item.uniquePath)
+            } else if (!pinnedPaths.contains(item.uniquePath)) {
+                pinnedPaths.add(item.uniquePath)
+            }
+        }
+        globalClass.preferencesManager.pinnedFilesInTabs = pinnedPaths.toSet()
+        unselectAllFiles()
+        updateContentSnapshot()
+    }
 
     fun updateContentSnapshot() {
         val activeFilters = selectedTypeFilters
@@ -276,9 +362,15 @@ class FilesTab(
         } else {
             emptyList()
         }
-        val filtered = if (activeFilters.isNotEmpty()) {
+        val now = System.currentTimeMillis()
+        val query = filterQuery.trim()
+        val customHours = customTimeFilterHours
+        val hasTimeFilter = selectedTimeFilter != TimeFilterOption.ALL || customHours != null
+        val filtered = if (activeFilters.isNotEmpty() || hasTimeFilter || query.isNotEmpty()) {
             activeFolderContent.filter { item ->
-                if (configuredFilters.isNotEmpty()) {
+                val matchesType = if (activeFilters.isEmpty()) {
+                    true
+                } else if (configuredFilters.isNotEmpty()) {
                     val anyFolderFilter = configuredFilters.any { "__folder__" in it.extensions }
                     if (item.isFolder && !anyFolderFilter) {
                         true
@@ -290,12 +382,53 @@ class FilesTab(
                         matchesTypeFilterExtension(item.extension, filter)
                     }
                 }
+                val matchesTime = when {
+                    customHours != null -> item.lastModified >= (now - customHours * 3_600_000L)
+                    selectedTimeFilter != TimeFilterOption.ALL -> selectedTimeFilter.matches(item.lastModified, now)
+                    else -> true
+                }
+                val matchesQuery = query.isEmpty() || item.displayName.contains(query, ignoreCase = true)
+
+                matchesType && matchesTime && matchesQuery
             }
         } else {
             activeFolderContent.toList()
         }
-        contentSnapshot = filtered
-        maxSiblingSize = filtered.maxOfOrNull { it.size }?.coerceAtLeast(1L) ?: 1L
+
+        val pinnedSet = pinnedPaths.toHashSet()
+        val finalOrdered = if (pinnedSet.isEmpty()) {
+            filtered
+        } else {
+            val (pinned, unpinned) = filtered.partition { pinnedSet.contains(it.uniquePath) }
+            pinned + unpinned
+        }
+
+        contentSnapshot = finalOrdered
+        filteredFoldersCount = finalOrdered.count { it.isFolder }
+        filteredFilesCount = finalOrdered.count { !it.isFolder }
+        maxSiblingSize = finalOrdered.maxOfOrNull { it.size }?.coerceAtLeast(1L) ?: 1L
+    }
+
+    fun isFilterActive(): Boolean =
+        selectedTypeFilters.isNotEmpty() || selectedTimeFilter != TimeFilterOption.ALL || customTimeFilterHours != null || selectedFormats.isNotEmpty() || filterQuery.isNotBlank()
+
+    fun areAllVisibleFilesSelected(): Boolean {
+        val visibleItems = contentSnapshot
+        return visibleItems.isNotEmpty() && visibleItems.all { selectedFiles.containsKey(it.uniquePath) }
+    }
+
+    fun pruneSelectionToVisible() {
+        if (selectedFiles.isEmpty()) return
+        val visiblePaths = contentSnapshot.mapTo(HashSet()) { it.uniquePath }
+        val removed = selectedFiles.keys.removeAll { it !in visiblePaths }
+        if (removed) {
+            selectedFilesCount = selectedFiles.size
+            dragSelectionVersion++
+            lastSelectedFileIndex = -1
+            updateSelectedFilesSize()
+            onSelectionChange()
+            requestHomeToolbarUpdate()
+        }
     }
 
     private fun matchesTypeFilterExtension(ext: String, filter: String?): Boolean {
@@ -464,13 +597,22 @@ class FilesTab(
     var selectedFormats by mutableStateOf<Set<String>>(emptySet())
     /** Multi-select type filters for ordinary folders; an empty set means show all files. */
     var selectedTypeFilters by mutableStateOf<Set<String>>(emptySet())
+    var customTimeFilterHours by mutableStateOf<Int?>(null)
+    var filterQuery by mutableStateOf("")
+    var showTextFilterBar by mutableStateOf(false)
+    var isTreeViewEnabled by mutableStateOf(false)
+    var treeVisitedOnly by mutableStateOf(false)
+    val visitedFolderPaths = mutableStateListOf<String>().apply {
+        if (homeDir !is VirtualFileHolder) add(homeDir.uniquePath)
+    }
     var pendingLockPath by mutableStateOf<String?>(null)
     var pendingLockMode by mutableStateOf(com.techflyers.compose.file.explorer.screen.main.tab.files.ui.dialog.FolderLockDialogMode.UNLOCK)
     var showCreateTaskDialog by mutableStateOf(false)
     var showSavedComparisonDialog by mutableStateOf(false)
+    var propertiesSelectionOverride by mutableStateOf<List<ContentHolder>?>(null)
 
     // Holds the file that has been long-clicked
-    var targetFile: ContentHolder? = null
+    var targetFile by mutableStateOf<ContentHolder?>(null)
     var compressTaskHolder: CompressTask? = null
 
     // The archive waiting for a password to be entered before opening
@@ -503,6 +645,10 @@ class FilesTab(
         private set
     var filesCount by mutableIntStateOf(0)
         private set
+    var filteredFoldersCount by mutableIntStateOf(0)
+        private set
+    var filteredFilesCount by mutableIntStateOf(0)
+        private set
     var selectedFilesCount by mutableIntStateOf(0)
     var dragSelectionVersion by mutableIntStateOf(0)
     var selectedFilesTotalSize by mutableLongStateOf(0L)
@@ -514,6 +660,9 @@ class FilesTab(
     var transientPressHighlightPath by mutableStateOf<String?>(null)
     var contentViewCoordinates by mutableStateOf<LayoutCoordinates?>(null)
     var pendingDropTransfer by mutableStateOf<PendingDropTransfer?>(null)
+    var pendingSystemFilesConfirmPath by mutableStateOf<String?>(null)
+    var pendingAutoLaunchSystemFilesPath by mutableStateOf<String?>(null)
+    var pendingShizukuPermissionFolder by mutableStateOf<ContentHolder?>(null)
     var activeBreadcrumbDropdownIndex by mutableIntStateOf(-1)
 
     private val dropTargets = mutableMapOf<String, LayoutCoordinates>()
@@ -667,6 +816,7 @@ class FilesTab(
 
     override fun onTabStarted() {
         super.onTabStarted()
+        isTabVisible = true
         // Load either the source file or the home tab
         scope.launch {
             if (source.isFile()) { // This is true when locating a file
@@ -693,10 +843,19 @@ class FilesTab(
     }
 
     override fun onTabStopped() {
+        isTabVisible = false
+        stopFolderObserver()
         recordCurrentScrollPosition()
     }
 
+    override fun onTabRemoved() {
+        isTabVisible = false
+        stopFolderObserver()
+    }
+
     override fun onTabResumed() {
+        isTabVisible = true
+        startFolderObserver()
         scope.launch {
             withContext(Dispatchers.Main) {
                 restoreCurrentScrollPositionIfNeeded()
@@ -733,21 +892,25 @@ class FilesTab(
             if (selectedFilesCount > 0) parts.add("📄 $selectedFilesCount")
             return parts.joinToString("  ")
         }
-        if (foldersCount + filesCount == 0) {
+        val isFiltered = isFilterActive()
+        val displayFolders = if (isFiltered) filteredFoldersCount else foldersCount
+        val displayFiles = if (isFiltered) filteredFilesCount else filesCount
+
+        if (displayFolders + displayFiles == 0) {
             return "Ø"
         }
-        if (globalClass.preferencesManager.deepEmptyFolderCheck && foldersCount > 0 && filesCount == 0 && activeFolder is LocalFileHolder) {
+        if (!isFiltered && globalClass.preferencesManager.deepEmptyFolderCheck && displayFolders > 0 && displayFiles == 0 && activeFolder is LocalFileHolder) {
             if (com.techflyers.compose.file.explorer.screen.main.tab.files.misc.FolderHierarchyChecker.isFolderEmptyWithin((activeFolder as LocalFileHolder).file)) {
                 return "○"
             }
         }
-        val isPagedCapped = activeFolder is VirtualFileHolder && (activeFolder as VirtualFileHolder).hasMoreContent
+        val isPagedCapped = !isFiltered && activeFolder is VirtualFileHolder && (activeFolder as VirtualFileHolder).hasMoreContent
         return if (isPagedCapped) {
-            "📄 $filesCount of many"
-        } else if (foldersCount > 0) {
-            "📁 $foldersCount   📄 $filesCount"
+            "📄 $displayFiles of many"
+        } else if (displayFolders > 0) {
+            "📁 $displayFolders   📄 $displayFiles"
         } else {
-            "📄 $filesCount"
+            "📄 $displayFiles"
         }
     }
 
@@ -775,7 +938,10 @@ class FilesTab(
         }
     }
 
-    fun canGoBack(): Boolean = historyBackStack.isNotEmpty() || (handleBackGesture && (activeFolder as? LocalFileHolder)?.file?.parentFile != null)
+    fun canGoBack(): Boolean = historyBackStack.isNotEmpty() || (handleBackGesture && (
+        (activeFolder as? LocalFileHolder)?.file?.parentFile != null ||
+            (activeFolder as? UsbFileHolder)?.isVolumeRoot == false
+        ))
 
     fun canGoForward(): Boolean = historyForwardStack.isNotEmpty()
 
@@ -841,7 +1007,8 @@ class FilesTab(
                     }
                 }
             }
-            return (activeFolder as? LocalFileHolder)?.file?.parentFile != null
+            return (activeFolder as? LocalFileHolder)?.file?.parentFile != null ||
+                (activeFolder as? UsbFileHolder)?.isVolumeRoot == false
         }
         return false
     }
@@ -894,6 +1061,22 @@ class FilesTab(
         return false
     }
 
+
+    fun selectAllFiles(invertIfAllSelected: Boolean = false) {
+        val visibleItems = contentSnapshot
+        if (invertIfAllSelected && areAllVisibleFilesSelected()) {
+            unselectAllFiles()
+            return
+        }
+        unselectAllFiles(false)
+        visibleItems.forEach {
+            selectedFiles[it.uniquePath] = it
+        }
+        selectedFilesCount = selectedFiles.size
+        dragSelectionVersion++
+        updateSelectedFilesSize()
+        quickReloadFiles()
+    }
 
     fun unselectAllFiles(quickReload: Boolean = true) {
         selectedFiles.clear()
@@ -954,6 +1137,28 @@ class FilesTab(
             return
         }
 
+        if (item is LocalFileHolder &&
+            com.techflyers.compose.file.explorer.saf.SafStorageManager.isRestrictedAndroidFolder(item.uniquePath)
+        ) {
+            if (!ShizukuManager.isPrivileged) {
+                ShizukuManager.checkStatus()
+            }
+            if (!ShizukuManager.isPrivileged) {
+                withContext(Dispatchers.Main) {
+                    if (requestGeneration != listingGeneration.get()) return@withContext
+                    if (ShizukuManager.isBinderAlive && !ShizukuManager.isShizukuGranted) {
+                        pendingShizukuPermissionFolder = item
+                        ShizukuManager.requestShizukuPermission()
+                    } else if (globalClass.preferencesManager.autoOpenSystemFilesForRestrictedFolders) {
+                        pendingAutoLaunchSystemFilesPath = item.uniquePath
+                    } else {
+                        pendingSystemFilesConfirmPath = item.uniquePath
+                    }
+                }
+                return
+            }
+        }
+
         val previousFolder = withContext(Dispatchers.Main) {
             if (requestGeneration != listingGeneration.get()) return@withContext null
             recordCurrentScrollPosition()
@@ -997,6 +1202,12 @@ class FilesTab(
             if (item != activeFolder) {
                 selectedFormats = emptySet()
                 selectedTypeFilters = emptySet()
+                selectedTimeFilter = TimeFilterOption.ALL
+                customTimeFilterHours = null
+                filterQuery = ""
+            }
+            if (item !is VirtualFileHolder && item.uniquePath !in visitedFolderPaths) {
+                visitedFolderPaths.add(item.uniquePath)
             }
             if (!rememberListState) {
                 savedFolderScrollPositions.remove(item.uniquePath)
@@ -1004,6 +1215,7 @@ class FilesTab(
                 contentColumnListStates.remove(item.uniquePath)
             }
             activeFolder = item
+            startFolderObserver()
             activeParentFolder = resolvedParent
             viewConfig = newViewConfig
             sortingPrefs = newSortingPrefs
@@ -1038,10 +1250,8 @@ class FilesTab(
             val cached = folderListingCache.get(item.uniquePath)
             if (cached != null) {
                 val currentMtime = item.file.lastModified()
-                val currentChildCount = item.file.list()?.size ?: -1
                 val currentShowHidden = globalClass.preferencesManager.showHiddenFiles
                 if (cached.mtime == currentMtime &&
-                    cached.childCount == currentChildCount &&
                     cached.showHidden == currentShowHidden
                 ) {
                     val effectiveSort = newSortingPrefs
@@ -1060,7 +1270,6 @@ class FilesTab(
                         }
                     }
                     lastKnownDirMtime = currentMtime
-                    lastKnownChildCount = currentChildCount
                     withContext(Dispatchers.Main) {
                         if (requestGeneration != listingGeneration.get()) return@withContext
                         isLoading = false
@@ -1083,8 +1292,15 @@ class FilesTab(
 
         withContext(Dispatchers.Main) {
             if (requestGeneration == listingGeneration.get() && !headerStateApplied) {
+                val viewTypeChanged = newViewConfig.viewType != viewConfig.viewType
                 applyFolderHeaderStateOnMain()
                 headerStateApplied = true
+                // Don't draw the previous folder's items in this folder's list/grid layout while it loads.
+                if (viewTypeChanged) {
+                    activeFolderContent.clear()
+                    updateContentSnapshot()
+                    isLoading = true
+                }
             }
         }
 
@@ -1093,16 +1309,24 @@ class FilesTab(
             val loadingIndicatorJob = launch(Dispatchers.Main) {
                 kotlinx.coroutines.delay(90)
                 if (requestGeneration == listingGeneration.get()) {
+                    // Slow folder: show it empty with the spinner instead of the previous folder's items.
+                    activeFolderContent.clear()
+                    updateContentSnapshot()
                     isLoading = true
                 }
             }
             try {
                 if (item is LocalFileHolder) {
                     val localFolder = item
+                    if (com.techflyers.compose.file.explorer.saf.SafStorageManager.needsSafGrant(localFolder.file)) {
+                        com.techflyers.compose.file.explorer.saf.SafStorageManager.promptSafGrantOnOpenIfNeeded(
+                            localFolder.file
+                        ) {
+                            reloadFiles()
+                        }
+                    }
                     val dirMtime = localFolder.file.lastModified()
-                    val dirChildCount = localFolder.file.list()?.size ?: -1
                     lastKnownDirMtime = dirMtime
-                    lastKnownChildCount = dirChildCount
 
                     val sorted = localFolder.listSortedContent()
                     if (!isActive || requestGeneration != listingGeneration.get()) return@launch
@@ -1113,7 +1337,6 @@ class FilesTab(
                         localFolder.uniquePath,
                         CachedFolderListing(
                             mtime = dirMtime,
-                            childCount = dirChildCount,
                             foldersCount = count.folders,
                             filesCount = count.files,
                             showHidden = globalClass.preferencesManager.showHiddenFiles,
@@ -1179,8 +1402,10 @@ class FilesTab(
                         isCategoryLoading = hasMoreAfterFirst
                         activeFolderContent.clear()
                         activeFolderContent.addAll(uniqueFirstPage)
-                        if (selectedTypeFilters.isEmpty()) {
+                        if (selectedTypeFilters.isEmpty() && selectedTimeFilter == TimeFilterOption.ALL && pinnedPaths.isEmpty()) {
                             contentSnapshot = uniqueFirstPage.toList()
+                            filteredFoldersCount = 0
+                            filteredFilesCount = uniqueFirstPage.size
                             maxSiblingSize = firstMaxSiblingSize
                         } else {
                             updateContentSnapshot()
@@ -1249,8 +1474,10 @@ class FilesTab(
                             withContext(Dispatchers.Main) {
                                 if (requestGeneration != listingGeneration.get()) return@withContext
                                 activeFolderContent.addAll(batchToCommit)
-                                if (selectedTypeFilters.isEmpty()) {
+                                if (selectedTypeFilters.isEmpty() && selectedTimeFilter == TimeFilterOption.ALL && pinnedPaths.isEmpty()) {
                                     contentSnapshot = snapshotCopy
+                                    filteredFoldersCount = 0
+                                    filteredFilesCount = snapshotCopy.size
                                     maxSiblingSize = snapshotMax
                                 } else {
                                     updateContentSnapshot()
@@ -1276,8 +1503,10 @@ class FilesTab(
                         withContext(Dispatchers.Main) {
                             if (requestGeneration != listingGeneration.get()) return@withContext
                             activeFolderContent.addAll(batchToCommit)
-                            if (selectedTypeFilters.isEmpty()) {
+                            if (selectedTypeFilters.isEmpty() && selectedTimeFilter == TimeFilterOption.ALL && pinnedPaths.isEmpty()) {
                                 contentSnapshot = snapshotCopy
+                                filteredFoldersCount = 0
+                                filteredFilesCount = snapshotCopy.size
                                 maxSiblingSize = snapshotMax
                             } else {
                                 updateContentSnapshot()
@@ -1319,8 +1548,10 @@ class FilesTab(
                                         withContext(Dispatchers.Main) {
                                             if (requestGeneration != listingGeneration.get()) return@withContext
                                             activeFolderContent.addAll(uniqueWalkBatch)
-                                            if (selectedTypeFilters.isEmpty()) {
+                                            if (selectedTypeFilters.isEmpty() && selectedTimeFilter == TimeFilterOption.ALL && pinnedPaths.isEmpty()) {
                                                 contentSnapshot = snapshotCopy
+                                                filteredFoldersCount = 0
+                                                filteredFilesCount = snapshotCopy.size
                                                 maxSiblingSize = snapshotMax
                                             } else {
                                                 updateContentSnapshot()
@@ -1449,9 +1680,10 @@ class FilesTab(
                 reloadFiles()
                 return true
             }
-            val childCount = dir.list()?.size ?: -1
-            if (lastKnownChildCount != -1 && childCount != -1 && childCount != lastKnownChildCount) {
-                reloadFiles()
+            return false
+        } else if (activeFolder is UsbFileHolder) {
+            if (!activeFolder.isValid()) {
+                validateActiveFolder()
                 return true
             }
             return false
@@ -1459,7 +1691,7 @@ class FilesTab(
             val shizukuList = com.techflyers.compose.file.explorer.screen.main.tab.files.shizuku.ShizukuManager.listFiles(activeFolder.uniquePath)
                 .filter {
                     val isHidden = it.name.startsWith(".")
-                    it.name != "metadata.json" && (globalClass.preferencesManager.showHiddenFiles || !isHidden)
+                    (it.name != "metadata.json" || !activeFolder.uniquePath.hasParent(globalClass.recycleBinDir.uniquePath)) && (globalClass.preferencesManager.showHiddenFiles || !isHidden)
                 }
             if (shizukuList.size != activeFolderContent.size ||
                 activeFolderContent.map { it.displayName }.toSet() != shizukuList.map { it.name }.toSet()) {
@@ -1535,9 +1767,16 @@ class FilesTab(
     }
 
     private fun validateBookmarks() {
-        globalClass.preferencesManager.bookmarks = globalClass.preferencesManager.bookmarks.filter {
+        val validBookmarks = globalClass.preferencesManager.bookmarks.filter {
             File(it).exists()
-        }.toSet()
+        }
+        if (validBookmarks.size != globalClass.preferencesManager.bookmarks.size) {
+            globalClass.preferencesManager.bookmarks = validBookmarks
+            val validTitles = globalClass.preferencesManager.bookmarkTitles.filterKeys { File(it).exists() }
+            if (validTitles.size != globalClass.preferencesManager.bookmarkTitles.size) {
+                globalClass.preferencesManager.bookmarkTitles = validTitles
+            }
+        }
     }
 
     private fun validateSearchResult() {
@@ -2080,6 +2319,14 @@ class FilesTab(
                         uris.add(getUriForFile(context, globalClass.packageName + ".provider", local.file))
                     }
                 }
+
+                // 5. Process UsbFileHolders
+                for (holder in filesToShare.filterIsInstance<UsbFileHolder>()) {
+                    val local = holder.copyToCache()
+                    if (local.file.exists()) {
+                        uris.add(getUriForFile(context, globalClass.packageName + ".provider", local.file))
+                    }
+                }
             } catch (e: Exception) {
                 logger.logError(e)
                 withContext(Dispatchers.Main) {
@@ -2167,6 +2414,10 @@ class FilesTab(
     }
 
     fun toggleApkDialog(file: LocalFileHolder?) {
+        if (isHomeSearchTab || globalClass.mainActivityManager.getActiveTab() !== this) {
+            globalClass.mainActivityManager.toggleApkDialog(file)
+            return
+        }
         if (file isNot null) {
             targetFile = file
             _dialogsState.update { it.copy(showApkDialog = true) }
@@ -2197,6 +2448,10 @@ class FilesTab(
 
     fun toggleBookmarksDialog(show: Boolean) {
         _dialogsState.update { it.copy(showBookmarkDialog = show) }
+    }
+
+    fun toggleRenameBookmarkDialog(target: ContentHolder?) {
+        _dialogsState.update { it.copy(bookmarkToRename = target) }
     }
 
     fun toggleDeleteConfirmationDialog(show: Boolean) {

@@ -1,7 +1,16 @@
 package com.techflyers.compose.file.explorer.screen.viewer.video
 
 import android.content.Context
+import android.media.AudioAttributes as AndroidAudioAttributes
+import android.media.AudioFocusRequest
+import android.media.AudioManager
 import android.net.Uri
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.os.PowerManager
+import android.util.Log
+import android.view.View
 import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
@@ -11,28 +20,35 @@ import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.TrackSelectionOverride
 import androidx.media3.common.Tracks
 import androidx.media3.common.util.UnstableApi
-import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.trackselection.DefaultTrackSelector
-import androidx.media3.extractor.DefaultExtractorsFactory
-import androidx.media3.extractor.mp4.Mp4Extractor
-import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.techflyers.compose.file.explorer.App.Companion.globalClass
 import com.techflyers.compose.file.explorer.R
 import com.techflyers.compose.file.explorer.common.isNot
 import com.techflyers.compose.file.explorer.common.name
 import com.techflyers.compose.file.explorer.common.showMsg
+import com.techflyers.compose.file.explorer.screen.preferences.constant.VideoDecoderMode
 import com.techflyers.compose.file.explorer.screen.viewer.ViewerInstance
 import com.techflyers.compose.file.explorer.screen.viewer.archive.ArchiveMediaQueueManager
 import com.techflyers.compose.file.explorer.screen.viewer.archive.ArchiveMediaSession
 import com.techflyers.compose.file.explorer.screen.viewer.media.MediaNotificationHelper
 import com.techflyers.compose.file.explorer.screen.viewer.media.SoftwareMediaRenderersFactory
+import com.techflyers.compose.file.explorer.screen.viewer.media.vlc.VlcEngine
+import com.techflyers.compose.file.explorer.screen.viewer.media.vlc.VlcMediaSourceHelper
+import com.techflyers.compose.file.explorer.screen.viewer.video.model.MediaTrackOption
 import com.techflyers.compose.file.explorer.screen.viewer.video.model.SubtitleItem
 import com.techflyers.compose.file.explorer.screen.viewer.video.model.VideoPlayerState
+import org.videolan.libvlc.LibVLC
+import org.videolan.libvlc.MediaPlayer as VlcMediaPlayer
+import org.videolan.libvlc.interfaces.IMedia
+import org.videolan.libvlc.interfaces.IVLCVout
+import org.videolan.libvlc.util.VLCVideoLayout
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -44,6 +60,10 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 
 class VideoPlayerInstance(
     override val uri: Uri,
@@ -51,21 +71,104 @@ class VideoPlayerInstance(
     val playlist: List<Uri> = listOf(),
     val archiveSession: ArchiveMediaSession? = null
 ) : ViewerInstance {
-    private val _playerState = MutableStateFlow(VideoPlayerState())
+    private val initialMode = runCatching {
+        VideoDecoderMode.fromOrdinal(globalClass.preferencesManager.videoDecoderMode)
+    }.getOrDefault(VideoDecoderMode.AUTO)
+
+    private val _playerState = MutableStateFlow(
+        VideoPlayerState(
+            decoderMode = initialMode,
+            preferSoftwareDecoder = initialMode == VideoDecoderMode.SOFTWARE,
+            activeDecoderLabel = formatModeDecoderLabel(
+                mode = initialMode,
+                preferSoftware = initialMode == VideoDecoderMode.SOFTWARE,
+                decoderName = null
+            )
+        )
+    )
     val playerState: StateFlow<VideoPlayerState> = _playerState.asStateFlow()
     private var exoPlayer: ExoPlayer? = null
+    private var libVlc: LibVLC? = null
+    private var vlcPlayer: VlcMediaPlayer? = null
+    private var vlcOpenedMedia: VlcMediaSourceHelper.OpenedMedia? = null
+    private var attachedVlcLayout: VLCVideoLayout? = null
+    private var vlcAudioFocusRequest: AudioFocusRequest? = null
+    private var vlcWakeLock: PowerManager.WakeLock? = null
+    private var vlcPlaylistIndex: Int = 0
+    private var pendingVlcSeekPositionMs: Long = 0L
+    private var vlcVolumeLevel: Float = 1f
     private var appContext: Context? = null
     private var positionTrackingJob: Job? = null
     private var mediaNotificationHelper: MediaNotificationHelper? = null
     private var audioFallbackRetriedForIndex: Int = -1
     private var softwareFallbackRetriedForIndex: Int = -1
+    private var hardwareFallbackRetriedForIndex: Int = -1
+    private var hasSyncedInitialPreference: Boolean = false
+
+    // --- LibVLC threading / lifecycle helpers -------------------------------------------------
+    // LibVLC delivers events on its own "VlcObject" thread. Re-entering LibVLC from that thread
+    // (stop/play/set time/read tracks) can deadlock or spin it, so every event is hopped to the
+    // main thread first. [vlcGeneration] lets us drop events that belong to a released player.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val vlcTrackRefreshPending = AtomicBoolean(false)
+    @Volatile
+    private var vlcGeneration: Int = 0
+
+    // The layout currently bound to the current LibVLC player (vs. [attachedVlcLayout], the layout
+    // the UI most recently handed us). Prevents repeated detach/attach on a playing player.
+    private var vlcBoundLayout: VLCVideoLayout? = null
+
+    // Playback start deferred until the VLCVideoLayout exists (Compose creates it a frame later).
+    private var pendingVlcStart: (() -> Unit)? = null
+
+    private val vlcLayoutChangeListener =
+        View.OnLayoutChangeListener { _, left, top, right, bottom, _, _, _, _ ->
+            val w = right - left
+            val h = bottom - top
+            // Keep PiP aspect ratio accurate if layout changes
+            if (w > 0 && h > 0 && _playerState.value.isUsingLibVlc) {
+                vlcPlayer?.vlcVout?.setWindowSize(w, h)
+            }
+        }
 
     // Per-video URI custom or overridden subtitle selection
     private val customSubtitlesByVideoUri = mutableMapOf<Uri, MutableList<SubtitleItem>>()
     private val selectedSubtitleByVideoUri = mutableMapOf<Uri, SubtitleItem?>()
 
     companion object {
+        private const val TAG = "VideoPlayerInstance"
+        private const val EXTERNAL_SUBTITLE_ID = "prism-external-subtitle"
+        private const val VLC_LAYOUT_WAIT_MS = 1500L
         val SUBTITLE_EXTENSIONS = setOf("srt", "vtt", "ass", "ssa", "ttml", "dfxp", "xml")
+
+        // LibVLC stop()/release() block until its internal threads exit. They must never run on the
+        // main thread (that is what froze the app with an ANR). One shared worker keeps the order
+        // player -> media -> LibVLC, and outlives the instance so teardown always completes.
+        private val vlcReleaseExecutor: ExecutorService = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "PrismVlcRelease").apply { isDaemon = true }
+        }
+
+        fun formatModeDecoderLabel(
+            mode: VideoDecoderMode,
+            preferSoftware: Boolean,
+            decoderName: String?
+        ): String {
+            val modePrefix = when (mode) {
+                VideoDecoderMode.AUTO -> "Auto • "
+                VideoDecoderMode.SOFTWARE -> ""
+                VideoDecoderMode.HARDWARE -> ""
+            }
+            if (decoderName.isNullOrBlank()) {
+                return if (preferSoftware) "${modePrefix}SW (FFmpeg)" else "${modePrefix}HW (MediaCodec)"
+            }
+            val lower = decoderName.lowercase()
+            val isSw = lower.contains("ffmpeg") ||
+                lower.contains("dav1d") ||
+                lower.startsWith("c2.android.") ||
+                lower.startsWith("omx.google.") ||
+                lower.contains(".sw.")
+            return if (isSw) "${modePrefix}SW ($decoderName)" else "${modePrefix}HW ($decoderName)"
+        }
 
         fun resolveSubtitleMimeType(fileName: String): String {
             return when (fileName.substringAfterLast('.', "").lowercase()) {
@@ -223,6 +326,7 @@ class VideoPlayerInstance(
                 .setMimeType(activeSub.mimeType)
                 .setLanguage(activeSub.language)
                 .setLabel(activeSub.name)
+                .setId(EXTERNAL_SUBTITLE_ID)
                 .setSelectionFlags(C.SELECTION_FLAG_DEFAULT or C.SELECTION_FLAG_AUTOSELECT)
                 .build()
             builder.setSubtitleConfigurations(listOf(subConfig))
@@ -248,22 +352,45 @@ class VideoPlayerInstance(
         preservePlaylistIndex: Int? = null
     ) {
         appContext = context.applicationContext
+        if (!hasSyncedInitialPreference) {
+            hasSyncedInitialPreference = true
+            val prefMode = runCatching {
+                VideoDecoderMode.fromOrdinal(globalClass.preferencesManager.videoDecoderMode)
+            }.getOrDefault(VideoDecoderMode.AUTO)
+            val initialPreferSw = prefMode == VideoDecoderMode.SOFTWARE
+            _playerState.update {
+                it.copy(
+                    decoderMode = prefMode,
+                    preferSoftwareDecoder = initialPreferSw
+                )
+            }
+        }
+
+        val currentMode = _playerState.value.decoderMode
         val preferSw = _playerState.value.preferSoftwareDecoder
         _playerState.update {
             it.copy(
                 isLoading = true,
                 isReady = false,
                 usePlatformPlayerFallback = false,
-                activeDecoderLabel = if (preferSw) "SW (FFmpeg)" else "HW (MediaCodec)",
+                isUsingLibVlc = false,
+                showLibVlcDownloadDialog = false,
+                libVlcHwErrorReason = null,
+                activeDecoderLabel = formatModeDecoderLabel(
+                    mode = currentMode,
+                    preferSoftware = preferSw,
+                    decoderName = null
+                ),
                 playbackErrorTitle = null,
                 playbackErrorDetails = null,
                 codecDiagnosticLog = null,
-                trackWarningMessage = null,
+                trackWarningMessage = if (preservePlaybackPositionMs != null) it.trackWarningMessage else null,
                 playlist = playlist
             )
         }
 
         withContext(Dispatchers.Main) {
+            releaseVlc()
             exoPlayer?.release()
             exoPlayer = null
 
@@ -308,7 +435,9 @@ class VideoPlayerInstance(
                 val initialUri = uris.getOrNull(startIndex) ?: uri
                 val (initialSubs, initialSelectedSub) = discoverSubtitlesForVideo(context, initialUri)
 
-                seekTo(startIndex, preservePlaybackPositionMs ?: 0L)
+                val resumeMs = if (preservePlaybackPositionMs == null) savedPositionFor(initialUri) else 0L
+                seekTo(startIndex, preservePlaybackPositionMs ?: resumeMs)
+                if (resumeMs > 0L) globalClass.showMsg("Resuming from ${formatResumeTime(resumeMs)}")
                 prepare()
                 playWhenReady = true
 
@@ -342,19 +471,18 @@ class VideoPlayerInstance(
                         initializedTimestampMs: Long,
                         initializationDurationMs: Long
                     ) {
-                        val lower = decoderName.lowercase()
-                        val isSw = lower.contains("ffmpeg") ||
-                            lower.contains("dav1d") ||
-                            lower.startsWith("c2.android.") ||
-                            lower.startsWith("omx.google.") ||
-                            lower.contains(".sw.")
-                        val friendly = if (isSw) "SW ($decoderName)" else "HW ($decoderName)"
+                        val friendly = formatModeDecoderLabel(
+                            mode = _playerState.value.decoderMode,
+                            preferSoftware = _playerState.value.preferSoftwareDecoder,
+                            decoderName = decoderName
+                        )
                         _playerState.update { it.copy(activeDecoderLabel = friendly) }
                     }
                 })
 
                 addListener(object : Player.Listener {
                     override fun onIsPlayingChanged(isPlaying: Boolean) {
+                        if (!isPlaying) savePlaybackPosition()
                         _playerState.update { currentState -> currentState.copy(isPlaying = isPlaying) }
                         updateNotification()
                     }
@@ -383,6 +511,12 @@ class VideoPlayerInstance(
 
                     override fun onTracksChanged(tracks: Tracks) {
                         inspectTracksSupport(tracks)
+                        _playerState.update {
+                            it.copy(
+                                audioTracks = trackOptions(tracks, C.TRACK_TYPE_AUDIO),
+                                embeddedSubtitleTracks = trackOptions(tracks, C.TRACK_TYPE_TEXT)
+                            )
+                        }
                     }
 
                     override fun onPlayerError(error: PlaybackException) {
@@ -394,6 +528,7 @@ class VideoPlayerInstance(
                         val currentIndex = player.currentMediaItemIndex
                         audioFallbackRetriedForIndex = -1
                         softwareFallbackRetriedForIndex = -1
+                        hardwareFallbackRetriedForIndex = -1
                         val currentUri = mediaItem?.localConfiguration?.uri ?: uris.getOrNull(currentIndex) ?: uri
                         val trackTitle = if (currentUri.scheme == "file") {
                             currentUri.path?.let { File(it).name } ?: currentUri.name
@@ -401,6 +536,19 @@ class VideoPlayerInstance(
                             currentUri.name
                         } ?: globalClass.getString(R.string.unknown)
                         val (subs, selectedSub) = discoverSubtitlesForVideo(context, currentUri)
+                        // Track picks and subtitle timing belong to the previous video.
+                        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                            .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
+                            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                            .build()
+                        if (reason == Player.MEDIA_ITEM_TRANSITION_REASON_AUTO || reason == Player.MEDIA_ITEM_TRANSITION_REASON_SEEK) {
+                            savedPositionFor(currentUri).takeIf { it > 0L }?.let { player.seekTo(currentIndex, it) }
+                        }
+
+                        // If in AUTO mode and a previous item fell back to SW, reset to HW-first for the new track
+                        val mode = _playerState.value.decoderMode
+                        val shouldResetToHwInAuto = mode == VideoDecoderMode.AUTO && _playerState.value.preferSoftwareDecoder
+
                         _playerState.update { currentState ->
                             currentState.copy(
                                 currentPlaylistIndex = currentIndex,
@@ -409,6 +557,7 @@ class VideoPlayerInstance(
                                 duration = player.duration.takeIf { d -> d isNot TIME_UNSET } ?: 0L,
                                 availableSubtitles = subs,
                                 selectedSubtitleUri = selectedSub?.uri,
+                                subtitleDelayMs = 0L,
                                 usePlatformPlayerFallback = false,
                                 playbackErrorTitle = null,
                                 playbackErrorDetails = null,
@@ -419,6 +568,22 @@ class VideoPlayerInstance(
                         updateNotification()
                         archiveSession?.let { session ->
                             ArchiveMediaQueueManager.prefetchWindow(session, currentIndex, windowSize = 2)
+                        }
+                        if (shouldResetToHwInAuto) {
+                            _playerState.update {
+                                it.copy(
+                                    preferSoftwareDecoder = false,
+                                    activeDecoderLabel = formatModeDecoderLabel(mode, false, null)
+                                )
+                            }
+                            CoroutineScope(Dispatchers.Main).launch {
+                                initializePlayer(
+                                    context = context,
+                                    uri = uri,
+                                    preservePlaybackPositionMs = 0L,
+                                    preservePlaylistIndex = currentIndex
+                                )
+                            }
                         }
                     }
                 })
@@ -449,21 +614,45 @@ class VideoPlayerInstance(
     }
 
     /**
-     * Toggles between Software-first (FFmpeg + c2.android.*) and Hardware-first decoding
-     * while preserving the current playlist index and playback timestamp.
+     * Sets a specific [VideoDecoderMode] (`AUTO`, `SOFTWARE`, `HARDWARE`), saves it to user preferences,
+     * and reinitializes the player at the current position.
      */
-    fun toggleDecoderMode(context: Context) {
-        val currentPos = exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
-        val currentIdx = exoPlayer?.currentMediaItemIndex ?: _playerState.value.currentPlaylistIndex
-        val nextPreferSw = !_playerState.value.preferSoftwareDecoder
+    fun setDecoderMode(context: Context, mode: VideoDecoderMode) {
+        val currentPos = if (_playerState.value.isUsingLibVlc) {
+            vlcPlayer?.time?.coerceAtLeast(0L) ?: 0L
+        } else {
+            exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
+        }
+        val currentIdx = if (_playerState.value.isUsingLibVlc) {
+            vlcPlaylistIndex
+        } else {
+            exoPlayer?.currentMediaItemIndex ?: _playerState.value.currentPlaylistIndex
+        }
+        val preferSw = mode == VideoDecoderMode.SOFTWARE
+        softwareFallbackRetriedForIndex = -1
+        hardwareFallbackRetriedForIndex = -1
+        releaseVlc()
+
+        runCatching {
+            globalClass.preferencesManager.videoDecoderMode = mode.ordinal
+        }
+
         _playerState.update {
             it.copy(
-                preferSoftwareDecoder = nextPreferSw,
-                activeDecoderLabel = if (nextPreferSw) "SW (FFmpeg)" else "HW (MediaCodec)"
+                decoderMode = mode,
+                preferSoftwareDecoder = preferSw,
+                isUsingLibVlc = false,
+                showLibVlcDownloadDialog = false,
+                activeDecoderLabel = formatModeDecoderLabel(mode, preferSw, null),
+                trackWarningMessage = null
             )
         }
-        val modeLabel = if (nextPreferSw) "Software Decoder (FFmpeg)" else "Hardware Decoder"
-        globalClass.showMsg("Switched to $modeLabel")
+        val modeLabel = when (mode) {
+            VideoDecoderMode.AUTO -> "Auto (Hardware first, Software fallback)"
+            VideoDecoderMode.SOFTWARE -> "Software Decoder (FFmpeg)"
+            VideoDecoderMode.HARDWARE -> "Hardware Decoder (MediaCodec)"
+        }
+        globalClass.showMsg("Decoder mode: $modeLabel")
         CoroutineScope(Dispatchers.Main).launch {
             initializePlayer(
                 context = context,
@@ -472,6 +661,16 @@ class VideoPlayerInstance(
                 preservePlaylistIndex = currentIdx
             )
         }
+    }
+
+    /**
+     * Toggles between Software-first (FFmpeg + c2.android.*) and Hardware-first decoding
+     * (used by the error recovery dialog and quick toggle) while preserving the current playback timestamp.
+     */
+    fun toggleDecoderMode(context: Context) {
+        val nextPreferSw = !_playerState.value.preferSoftwareDecoder
+        val targetMode = if (nextPreferSw) VideoDecoderMode.SOFTWARE else VideoDecoderMode.HARDWARE
+        setDecoderMode(context, targetMode)
     }
 
     private fun inspectTracksSupport(tracks: Tracks) {
@@ -487,32 +686,29 @@ class VideoPlayerInstance(
         val diagnosticReport = buildTrackDiagnostics(tracks)
 
         if (videoGroups.isNotEmpty() && !hasSupportedVideo) {
-            // If we were in Hardware mode, automatically retry in Software (FFmpeg) mode first!
-            val currentIdx = exoPlayer?.currentMediaItemIndex ?: 0
-            val ctx = appContext
-            if (!_playerState.value.preferSoftwareDecoder && ctx != null && softwareFallbackRetriedForIndex != currentIdx) {
-                softwareFallbackRetriedForIndex = currentIdx
-                _playerState.update { it.copy(preferSoftwareDecoder = true, activeDecoderLabel = "SW (FFmpeg)") }
-                CoroutineScope(Dispatchers.Main).launch {
-                    initializePlayer(
-                        context = ctx,
-                        uri = uri,
-                        preservePlaybackPositionMs = 0L,
-                        preservePlaylistIndex = currentIdx
-                    )
-                }
-                return
-            }
-
             val firstFormat = videoGroups.first().getTrackFormat(0)
             val codecLabel = describeCodecName(firstFormat.sampleMimeType, firstFormat.codecs)
             val dims = if (firstFormat.width != Format.NO_VALUE && firstFormat.height != Format.NO_VALUE) {
                 " (${firstFormat.width}×${firstFormat.height})"
             } else ""
+            val currentIdx = exoPlayer?.currentMediaItemIndex ?: 0
+            val ctx = appContext
+            if (!_playerState.value.preferSoftwareDecoder && ctx != null && softwareFallbackRetriedForIndex != currentIdx) {
+                val hwReason = "Unsupported video codec $codecLabel$dims"
+                if (handleHwDecoderFailure(ctx, currentIdx, 0L, hwReason, fromTrackInspection = true)) {
+                    return
+                }
+            }
+
+            val policy = globalClass.preferencesManager.libVlcFallbackPolicy
+            val shouldPromptVlc = ctx != null && !VlcEngine.isInstalled(ctx) && policy == 0
             _playerState.update { state ->
                 state.copy(
                     isLoading = false,
                     isReady = false,
+                    hwDecoderFailed = true,
+                    showLibVlcDownloadDialog = shouldPromptVlc,
+                    libVlcHwErrorReason = "Built-in decoders could not decode $codecLabel$dims.",
                     playbackErrorTitle = "Unsupported Video Codec",
                     playbackErrorDetails = "This video track uses $codecLabel$dims, which could not be decoded by the bundled FFmpeg software decoder or device MediaCodec.",
                     codecDiagnosticLog = diagnosticReport
@@ -524,11 +720,24 @@ class VideoPlayerInstance(
         if (audioGroups.isNotEmpty() && !hasSupportedAudio) {
             val firstAudio = audioGroups.first().getTrackFormat(0)
             val audioCodec = describeCodecName(firstAudio.sampleMimeType, firstAudio.codecs)
+            val currentIdx = exoPlayer?.currentMediaItemIndex ?: 0
+            val ctx = appContext
+            if (!_playerState.value.preferSoftwareDecoder && ctx != null && softwareFallbackRetriedForIndex != currentIdx) {
+                if (handleHwDecoderFailure(ctx, currentIdx, 0L, "Unsupported audio codec $audioCodec", fromTrackInspection = true)) {
+                    return
+                }
+            }
+
             if (videoGroups.isEmpty()) {
+                val policy = globalClass.preferencesManager.libVlcFallbackPolicy
+                val shouldPromptVlc = ctx != null && !VlcEngine.isInstalled(ctx) && policy == 0
                 _playerState.update { state ->
                     state.copy(
                         isLoading = false,
                         isReady = false,
+                        hwDecoderFailed = true,
+                        showLibVlcDownloadDialog = shouldPromptVlc,
+                        libVlcHwErrorReason = "Unsupported audio track ($audioCodec).",
                         playbackErrorTitle = "Unsupported Audio Codec",
                         playbackErrorDetails = "This media file uses $audioCodec, which is not supported by the audio decoders.",
                         codecDiagnosticLog = diagnosticReport
@@ -537,6 +746,7 @@ class VideoPlayerInstance(
             } else {
                 _playerState.update { state ->
                     state.copy(
+                        hwDecoderFailed = true,
                         trackWarningMessage = "Audio track ($audioCodec) is not supported; playing video without sound.",
                         codecDiagnosticLog = diagnosticReport
                     )
@@ -545,13 +755,90 @@ class VideoPlayerInstance(
         }
     }
 
+    private fun handleHwDecoderFailure(
+        ctx: Context,
+        currentIdx: Int,
+        currentPos: Long,
+        hwReason: String,
+        fromTrackInspection: Boolean
+    ): Boolean {
+        val policy = globalClass.preferencesManager.libVlcFallbackPolicy
+        val mode = _playerState.value.decoderMode
+
+        if (policy == 1 && VlcEngine.isInstalled(ctx)) {
+            softwareFallbackRetriedForIndex = currentIdx
+            _playerState.update {
+                it.copy(
+                    hwDecoderFailed = true,
+                    libVlcHwErrorReason = hwReason,
+                    trackWarningMessage = "Hardware decoder failed; switched to LibVLC."
+                )
+            }
+            switchToLibVlc(ctx, preservePositionMs = currentPos, preserveIndex = currentIdx)
+            return true
+        }
+
+        if (mode == VideoDecoderMode.HARDWARE) {
+            softwareFallbackRetriedForIndex = currentIdx
+            exoPlayer?.pause()
+            if (VlcEngine.isInstalled(ctx) && policy == 0) {
+                _playerState.update {
+                    it.copy(
+                        isLoading = false,
+                        hwDecoderFailed = true,
+                        libVlcHwErrorReason = hwReason,
+                        playbackErrorTitle = "Hardware Decoder Error",
+                        playbackErrorDetails = "$hwReason. Switch to LibVLC or Built-in FFmpeg software decoding to play.",
+                        showLibVlcDownloadDialog = false
+                    )
+                }
+                return true
+            }
+            if (!VlcEngine.isInstalled(ctx) && policy == 0) {
+                _playerState.update {
+                    it.copy(
+                        isLoading = false,
+                        hwDecoderFailed = true,
+                        libVlcHwErrorReason = hwReason,
+                        showLibVlcDownloadDialog = true,
+                        playbackErrorTitle = "Hardware Decoder Error",
+                        playbackErrorDetails = "$hwReason. Download LibVLC or try Built-in FFmpeg."
+                    )
+                }
+                return true
+            }
+        }
+
+        softwareFallbackRetriedForIndex = currentIdx
+        _playerState.update {
+            it.copy(
+                hwDecoderFailed = true,
+                preferSoftwareDecoder = true,
+                activeDecoderLabel = formatModeDecoderLabel(it.decoderMode, true, null),
+                trackWarningMessage = if (fromTrackInspection) {
+                    "HW decoder unsupported ($hwReason); using FFmpeg SW."
+                } else {
+                    "Hardware decoder failed; switched to FFmpeg software decoder."
+                }
+            )
+        }
+        CoroutineScope(Dispatchers.Main).launch {
+            initializePlayer(
+                context = ctx,
+                uri = uri,
+                preservePlaybackPositionMs = currentPos,
+                preservePlaylistIndex = currentIdx
+            )
+        }
+        return true
+    }
+
     private fun handlePlaybackException(error: PlaybackException) {
         val player = exoPlayer
         val currentIdx = player?.currentMediaItemIndex ?: 0
         val currentPos = player?.currentPosition?.coerceAtLeast(0L) ?: 0L
         val ctx = appContext
 
-        // If Hardware decoder failed, automatically fallback to Software (FFmpeg) decoder!
         val isDecoderFailure = error.errorCode in setOf(
             PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
             PlaybackException.ERROR_CODE_DECODER_QUERY_FAILED,
@@ -559,13 +846,22 @@ class VideoPlayerInstance(
             PlaybackException.ERROR_CODE_DECODING_FORMAT_EXCEEDS_CAPABILITIES,
             PlaybackException.ERROR_CODE_DECODING_FORMAT_UNSUPPORTED
         )
+
+        // 1. If Hardware decoder failed (in AUTO or HARDWARE mode), run configured HW failure fallback/prompt
         if (isDecoderFailure && !_playerState.value.preferSoftwareDecoder && ctx != null && softwareFallbackRetriedForIndex != currentIdx) {
-            softwareFallbackRetriedForIndex = currentIdx
+            if (handleHwDecoderFailure(ctx, currentIdx, currentPos, error.cause?.message ?: error.errorCodeName, fromTrackInspection = false)) {
+                return
+            }
+        }
+
+        // 2. If Software decoder failed (in SOFTWARE mode), automatically try Hardware decoder as fallback!
+        if (isDecoderFailure && _playerState.value.preferSoftwareDecoder && ctx != null && hardwareFallbackRetriedForIndex != currentIdx && softwareFallbackRetriedForIndex != currentIdx) {
+            hardwareFallbackRetriedForIndex = currentIdx
             _playerState.update {
                 it.copy(
-                    preferSoftwareDecoder = true,
-                    activeDecoderLabel = "SW (FFmpeg)",
-                    trackWarningMessage = "Hardware decoder failed; switched to FFmpeg software decoder."
+                    preferSoftwareDecoder = false,
+                    activeDecoderLabel = formatModeDecoderLabel(it.decoderMode, false, null),
+                    trackWarningMessage = "Software decoder failed; switched to Hardware decoder."
                 )
             }
             CoroutineScope(Dispatchers.Main).launch {
@@ -650,11 +946,31 @@ class VideoPlayerInstance(
                 error.cause?.message ?: error.message ?: "Unable to play this media file (${error.errorCodeName})."
         }
 
+        val isRecoverableWithVlc = isDecoderFailure ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED ||
+            error.errorCode == PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED
+
+        val policy = globalClass.preferencesManager.libVlcFallbackPolicy
+        if (isRecoverableWithVlc && ctx != null && policy == 1 && VlcEngine.isInstalled(ctx)) {
+            switchToLibVlc(ctx, preservePositionMs = currentPos, preserveIndex = currentIdx)
+            return
+        }
+
+        val shouldPromptVlc = isRecoverableWithVlc &&
+            ctx != null &&
+            !VlcEngine.isInstalled(ctx) &&
+            policy == 0
+
         _playerState.update { state ->
             state.copy(
                 isLoading = false,
                 isReady = false,
                 isPlaying = false,
+                hwDecoderFailed = state.hwDecoderFailed || isDecoderFailure,
+                showLibVlcDownloadDialog = shouldPromptVlc,
+                libVlcHwErrorReason = if (shouldPromptVlc) {
+                    error.cause?.message ?: error.errorCodeName
+                } else state.libVlcHwErrorReason,
                 playbackErrorTitle = errorTitle,
                 playbackErrorDetails = humanDetails,
                 codecDiagnosticLog = causeChain
@@ -728,6 +1044,33 @@ class VideoPlayerInstance(
     }
 
     fun selectSubtitle(context: Context, subtitle: SubtitleItem?) {
+        if (_playerState.value.isUsingLibVlc) {
+            val vlc = vlcPlayer ?: return
+            val uris = _playerState.value.playlist.ifEmpty { playlist.ifEmpty { listOf(uri) } }
+            val currentUri = uris.getOrNull(vlcPlaylistIndex) ?: uri
+            selectedSubtitleByVideoUri[currentUri] = subtitle
+            if (subtitle == null) {
+                vlc.setSpuTrack(-1)
+                _playerState.update { it.copy(subtitlesEnabled = false, selectedSubtitleUri = null) }
+            } else {
+                vlc.addSlave(IMedia.Slave.Type.Subtitle, subtitle.uri, true)
+                vlc.setSpuDelay(0L)
+                _playerState.update {
+                    it.copy(
+                        subtitlesEnabled = true,
+                        selectedSubtitleUri = subtitle.uri,
+                        subtitleDelayMs = 0L
+                    )
+                }
+                CoroutineScope(Dispatchers.Main).launch {
+                    delay(250)
+                    refreshVlcTracks()
+                }
+                globalClass.showMsg("Subtitle loaded: ${subtitle.name}")
+            }
+            return
+        }
+
         val player = exoPlayer ?: return
         val currentIndex = player.currentMediaItemIndex
         val uris = _playerState.value.playlist.ifEmpty { listOf(uri) }
@@ -741,41 +1084,189 @@ class VideoPlayerInstance(
             return
         }
 
-        // Enable text track rendering and replace current MediaItem preserving playback position
-        val savedPosition = player.currentPosition
-        val wasPlaying = player.playWhenReady
-
         player.trackSelectionParameters = player.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
+            .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setPreferredTextLanguage(subtitle.language)
             .build()
-
-        val updatedMediaItem = buildMediaItemWithSubtitles(
-            context = context,
-            itemUri = currentUri,
-            overrideSelectedSub = subtitle,
-            hasExplicitOverride = true
-        )
-
-        player.replaceMediaItem(currentIndex, updatedMediaItem)
-        player.seekTo(currentIndex, savedPosition)
-        player.playWhenReady = wasPlaying
+        reloadSubtitle(context, currentIndex, currentUri, subtitle)
 
         syncSubtitleStateForUri(context, currentUri)
         _playerState.update {
             it.copy(
                 subtitlesEnabled = true,
-                selectedSubtitleUri = subtitle.uri
+                selectedSubtitleUri = subtitle.uri,
+                subtitleDelayMs = 0L
             )
         }
         globalClass.showMsg("Subtitle loaded: ${subtitle.name}")
     }
 
+    /** Replaces the current item with [subtitle] side-loaded, keeping the playback position. */
+    private fun reloadSubtitle(context: Context, index: Int, videoUri: Uri, subtitle: SubtitleItem) {
+        val player = exoPlayer ?: return
+        val savedPosition = player.currentPosition
+        val wasPlaying = player.playWhenReady
+        val updatedMediaItem = buildMediaItemWithSubtitles(
+            context = context,
+            itemUri = videoUri,
+            overrideSelectedSub = subtitle,
+            hasExplicitOverride = true
+        )
+        player.replaceMediaItem(index, updatedMediaItem)
+        player.seekTo(index, savedPosition)
+        player.playWhenReady = wasPlaying
+    }
+
+    /**
+     * Moves the selected subtitle file's cues by [delayMs] (positive = later) by loading a shifted copy.
+     * Embedded subtitle tracks can't be shifted: Media3 has no subtitle offset.
+     */
+    fun setSubtitleDelay(context: Context, delayMs: Long) {
+        if (_playerState.value.isUsingLibVlc) {
+            val vlc = vlcPlayer ?: return
+            // LibVLC SPU delay is in microseconds.
+            vlc.setSpuDelay(delayMs * 1000L)
+            _playerState.update { it.copy(subtitleDelayMs = delayMs) }
+            return
+        }
+
+        val player = exoPlayer ?: return
+        val state = _playerState.value
+        val selected = state.availableSubtitles.firstOrNull { it.uri == state.selectedSubtitleUri } ?: return
+        val source = selected.uri.path?.let(::File)?.takeIf { it.isFile } ?: return
+        if (source.extension.lowercase() !in SubtitleShift.SUPPORTED_EXTENSIONS) {
+            globalClass.showMsg("Timing can't be changed for .${source.extension} subtitles")
+            return
+        }
+        val target = if (delayMs == 0L) selected else runCatching {
+            val text = source.readText(Charsets.ISO_8859_1)
+            val out = File(context.cacheDir, "subtitle_shift/${source.name}").apply { parentFile?.mkdirs() }
+            out.writeText(SubtitleShift.shift(text, source.extension, delayMs), Charsets.ISO_8859_1)
+            selected.copy(uri = Uri.fromFile(out))
+        }.getOrElse {
+            globalClass.showMsg("Couldn't change subtitle timing")
+            return
+        }
+        val uris = state.playlist.ifEmpty { listOf(uri) }
+        val index = player.currentMediaItemIndex
+        reloadSubtitle(context, index, uris.getOrNull(index) ?: uri, target)
+        _playerState.update { it.copy(subtitleDelayMs = delayMs) }
+    }
+
+    fun selectAudioTrack(option: MediaTrackOption) {
+        if (_playerState.value.isUsingLibVlc) {
+            val trackId = option.vlcTrackId ?: option.trackIndex
+            vlcPlayer?.setAudioTrack(trackId)
+            refreshVlcTracks()
+            return
+        }
+        selectTrack(C.TRACK_TYPE_AUDIO, option)
+    }
+
+    fun selectEmbeddedSubtitle(option: MediaTrackOption) {
+        if (_playerState.value.isUsingLibVlc) {
+            val trackId = option.vlcTrackId ?: option.trackIndex
+            vlcPlayer?.setSpuTrack(trackId)
+            _playerState.update { it.copy(subtitlesEnabled = true, selectedSubtitleUri = null) }
+            refreshVlcTracks()
+            return
+        }
+        selectTrack(C.TRACK_TYPE_TEXT, option)
+        _playerState.update { it.copy(subtitlesEnabled = true, selectedSubtitleUri = null, subtitleDelayMs = 0L) }
+    }
+
+    private fun selectTrack(type: Int, option: MediaTrackOption) {
+        val player = exoPlayer ?: return
+        val group = option.group ?: return
+        player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+            .setTrackTypeDisabled(type, false)
+            .setOverrideForType(TrackSelectionOverride(group, option.trackIndex))
+            .build()
+    }
+
+    @OptIn(UnstableApi::class)
+    private fun trackOptions(tracks: Tracks, type: Int): List<MediaTrackOption> {
+        var number = 0
+        return tracks.groups.filter { it.type == type }.flatMap { group ->
+            (0 until group.length).mapNotNull { i ->
+                val format = group.getTrackFormat(i)
+                number++
+                if (!group.isTrackSupported(i)) return@mapNotNull null
+                // The side-loaded subtitle file is already listed by name in the sheet.
+                if (type == C.TRACK_TYPE_TEXT && format.id?.contains(EXTERNAL_SUBTITLE_ID) == true) return@mapNotNull null
+                MediaTrackOption(group.mediaTrackGroup, i, trackLabel(format, number, type), group.isTrackSelected(i))
+            }
+        }
+    }
+
+    private fun trackLabel(format: Format, number: Int, type: Int): String {
+        val language = format.language?.takeIf { it != "und" && it != C.LANGUAGE_UNDETERMINED }
+            ?.let { Locale.forLanguageTag(it).displayLanguage.ifBlank { it } }
+        val channels = if (type != C.TRACK_TYPE_AUDIO) null else when (format.channelCount) {
+            1 -> "Mono"; 2 -> "Stereo"; 6 -> "5.1"; 8 -> "7.1"; else -> null
+        }
+        // Subtitles reach the player already converted to Media3's internal cue format, so no codec for them.
+        val codec = if (type != C.TRACK_TYPE_AUDIO) null else when (val mime = format.sampleMimeType) {
+            MimeTypes.AUDIO_AAC, "audio/mp4a-latm" -> "AAC"
+            MimeTypes.AUDIO_E_AC3, MimeTypes.AUDIO_E_AC3_JOC -> "E-AC3"
+            MimeTypes.AUDIO_RAW -> "PCM"
+            else -> mime?.substringAfter('/')?.removePrefix("x-")?.removePrefix("vnd.")?.uppercase()
+        }
+        val parts = listOfNotNull(format.label, language, channels, codec).distinct()
+        return "Track $number" + if (parts.isEmpty()) "" else " · " + parts.joinToString(" · ")
+    }
+
+    private val resumePrefs
+        get() = appContext?.getSharedPreferences("video_resume_positions", Context.MODE_PRIVATE)
+
+    private fun currentItemUri(): Uri {
+        val index = if (_playerState.value.isUsingLibVlc) {
+            vlcPlaylistIndex
+        } else {
+            exoPlayer?.currentMediaItemIndex ?: 0
+        }
+        return _playerState.value.playlist.ifEmpty { listOf(uri) }.getOrNull(index) ?: uri
+    }
+
+    // shortcut: positions are kept forever per URI; prune old entries if this file ever grows noticeably.
+    private fun savePlaybackPosition() {
+        val prefs = resumePrefs ?: return
+        val key = currentItemUri().toString()
+        val position = if (_playerState.value.isUsingLibVlc) {
+            vlcPlayer?.time?.coerceAtLeast(0L) ?: return
+        } else {
+            exoPlayer?.currentPosition ?: return
+        }
+        val duration = if (_playerState.value.isUsingLibVlc) {
+            vlcPlayer?.length?.coerceAtLeast(0L) ?: 0L
+        } else {
+            exoPlayer?.duration ?: return
+        }
+        // Nothing worth resuming: unknown length, short clips, barely started or (almost) finished.
+        if (duration == TIME_UNSET || duration < 60_000 || position < 5_000 || position > duration - 10_000) {
+            prefs.edit().remove(key).apply()
+        } else {
+            prefs.edit().putLong(key, position).apply()
+        }
+    }
+
+    private fun savedPositionFor(itemUri: Uri): Long = resumePrefs?.getLong(itemUri.toString(), 0L) ?: 0L
+
+    private fun formatResumeTime(ms: Long): String {
+        val s = ms / 1000
+        return if (s >= 3600) "%d:%02d:%02d".format(s / 3600, (s / 60) % 60, s % 60) else "%d:%02d".format(s / 60, s % 60)
+    }
+
     fun addAndSelectExternalSubtitle(context: Context, file: File) {
         if (!file.exists() || !file.isFile) return
         val uris = _playerState.value.playlist.ifEmpty { listOf(uri) }
-        val currentIndex = exoPlayer?.currentMediaItemIndex ?: 0
+        val currentIndex = if (_playerState.value.isUsingLibVlc) {
+            vlcPlaylistIndex
+        } else {
+            exoPlayer?.currentMediaItemIndex ?: 0
+        }
         val currentUri = uris.getOrNull(currentIndex) ?: uri
 
         val item = SubtitleItem(
@@ -793,6 +1284,19 @@ class VideoPlayerInstance(
     }
 
     fun toggleSubtitles(enabled: Boolean) {
+        if (_playerState.value.isUsingLibVlc) {
+            val vlc = vlcPlayer
+            if (vlc != null) {
+                if (!enabled) {
+                    vlc.setSpuTrack(-1)
+                } else {
+                    val firstSpu = vlc.spuTracks?.firstOrNull { it.id != -1 }
+                    if (firstSpu != null) vlc.setSpuTrack(firstSpu.id)
+                }
+            }
+            _playerState.update { it.copy(subtitlesEnabled = enabled) }
+            return
+        }
         exoPlayer?.let { player ->
             player.trackSelectionParameters = player.trackSelectionParameters
                 .buildUpon()
@@ -809,14 +1313,33 @@ class VideoPlayerInstance(
     private fun startPositionTracking() {
         positionTrackingJob?.cancel()
         positionTrackingJob = CoroutineScope(Dispatchers.Main).launch {
+            var ticks = 0
             while (true) {
-                exoPlayer?.let { player ->
-                    if (!_playerState.value.usePlatformPlayerFallback) {
+                val usingVlc = _playerState.value.isUsingLibVlc
+                if (usingVlc) {
+                    val vlc = vlcPlayer
+                    if (vlc != null) {
+                        if (++ticks % 50 == 0 && vlc.isPlaying) savePlaybackPosition()
+                        val pos = vlc.time.coerceAtLeast(0L)
+                        val dur = vlc.length.coerceAtLeast(0L)
                         _playerState.update { currentState ->
                             currentState.copy(
-                                currentPosition = player.currentPosition,
-                                duration = player.duration.takeIf { it isNot TIME_UNSET } ?: 0L
+                                currentPosition = pos,
+                                duration = dur,
+                                isPlaying = vlc.isPlaying
                             )
+                        }
+                    }
+                } else {
+                    if (++ticks % 50 == 0 && exoPlayer?.isPlaying == true) savePlaybackPosition()
+                    exoPlayer?.let { player ->
+                        if (!_playerState.value.usePlatformPlayerFallback) {
+                            _playerState.update { currentState ->
+                                currentState.copy(
+                                    currentPosition = player.currentPosition,
+                                    duration = player.duration.takeIf { it isNot TIME_UNSET } ?: 0L
+                                )
+                            }
                         }
                     }
                 }
@@ -826,6 +1349,25 @@ class VideoPlayerInstance(
     }
 
     fun playPause() {
+        if (_playerState.value.isUsingLibVlc) {
+            val vlc = vlcPlayer ?: return
+            if (vlc.isPlaying) {
+                vlc.pause()
+                savePlaybackPosition()
+                _playerState.update { it.copy(isPlaying = false) }
+            } else {
+                appContext?.let { acquireVlcPlaybackResources(it) }
+                if (vlc.playerState == IMedia.State.Ended || vlc.playerState == IMedia.State.Stopped) {
+                    loadVlcTrackAtIndex(appContext ?: return, vlcPlaylistIndex, preservePositionMs = 0L)
+                } else {
+                    vlc.play()
+                }
+                _playerState.update { it.copy(isPlaying = true) }
+            }
+            updateNotification()
+            return
+        }
+
         exoPlayer?.let { player ->
             if (player.isPlaying) {
                 player.pause()
@@ -839,10 +1381,27 @@ class VideoPlayerInstance(
     }
 
     fun seekTo(position: Long) {
+        if (_playerState.value.isUsingLibVlc) {
+            vlcPlayer?.let { vlc ->
+                vlc.time = position.coerceAtLeast(0L)
+                _playerState.update { it.copy(currentPosition = position.coerceAtLeast(0L)) }
+                updateNotification()
+            }
+            return
+        }
         exoPlayer?.seekTo(position)
     }
 
     fun seekBy(offsetMs: Long) {
+        if (_playerState.value.isUsingLibVlc) {
+            val vlc = vlcPlayer ?: return
+            val target = (vlc.time + offsetMs).coerceAtLeast(0L)
+            val dur = vlc.length
+            val clamped = if (dur > 0L) target.coerceAtMost(dur) else target
+            vlc.time = clamped
+            _playerState.update { it.copy(currentPosition = clamped) }
+            return
+        }
         exoPlayer?.let { player ->
             val targetPosition = (player.currentPosition + offsetMs).coerceAtLeast(0L)
             val duration = player.duration
@@ -857,11 +1416,23 @@ class VideoPlayerInstance(
     }
 
     fun setPlaybackSpeed(speed: Float) {
+        if (_playerState.value.isUsingLibVlc) {
+            vlcPlayer?.rate = speed
+            _playerState.update { it.copy(playbackSpeed = speed) }
+            return
+        }
         exoPlayer?.setPlaybackSpeed(speed)
         _playerState.update { it.copy(playbackSpeed = speed) }
     }
 
     fun toggleMute() {
+        if (_playerState.value.isUsingLibVlc) {
+            val nextVol = if (_playerState.value.isMuted) 1f else 0f
+            vlcVolumeLevel = nextVol
+            vlcPlayer?.volume = (nextVol * 100f).toInt()
+            _playerState.update { it.copy(isMuted = nextVol == 0f) }
+            return
+        }
         exoPlayer?.let { player ->
             val currentVolume = player.volume
             val newVolume = if (currentVolume > 0f) 0f else 1f
@@ -871,8 +1442,14 @@ class VideoPlayerInstance(
     }
 
     fun setVolume(volume: Float) {
+        val clamped = volume.coerceIn(0f, 1f)
+        if (_playerState.value.isUsingLibVlc) {
+            vlcVolumeLevel = clamped
+            vlcPlayer?.volume = (clamped * 100f).toInt()
+            _playerState.update { it.copy(isMuted = clamped == 0f) }
+            return
+        }
         exoPlayer?.let { player ->
-            val clamped = volume.coerceIn(0f, 1f)
             player.volume = clamped
             _playerState.update { it.copy(isMuted = clamped == 0f) }
         }
@@ -892,7 +1469,8 @@ class VideoPlayerInstance(
 
     fun toggleRepeatMode(): Int {
         val currentMode = _playerState.value.repeatMode
-        val hasMultiple = playlist.size > 1 || (exoPlayer?.mediaItemCount ?: 0) > 1
+        val uris = _playerState.value.playlist.ifEmpty { playlist.ifEmpty { listOf(uri) } }
+        val hasMultiple = uris.size > 1 || (exoPlayer?.mediaItemCount ?: 0) > 1
         val newMode = when (currentMode) {
             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ONE
             Player.REPEAT_MODE_ONE -> if (hasMultiple) Player.REPEAT_MODE_ALL else Player.REPEAT_MODE_OFF
@@ -905,6 +1483,15 @@ class VideoPlayerInstance(
     }
 
     fun removePlaylistItem(index: Int): List<Uri> {
+        if (_playerState.value.isUsingLibVlc) {
+            val list = _playerState.value.playlist.toMutableList()
+            if (index !in list.indices) return list
+            list.removeAt(index)
+            val nextIdx = vlcPlaylistIndex.coerceAtMost((list.size - 1).coerceAtLeast(0))
+            vlcPlaylistIndex = nextIdx
+            _playerState.update { it.copy(playlist = list, currentPlaylistIndex = nextIdx) }
+            return list
+        }
         val player = exoPlayer ?: return _playerState.value.playlist
         if (index !in 0 until player.mediaItemCount) return _playerState.value.playlist
 
@@ -925,6 +1512,14 @@ class VideoPlayerInstance(
         archiveSession?.let { session ->
             ArchiveMediaQueueManager.prefetchWindow(session, index, windowSize = 2)
         }
+        if (_playerState.value.isUsingLibVlc) {
+            val ctx = appContext ?: return
+            val uris = _playerState.value.playlist.ifEmpty { playlist.ifEmpty { listOf(uri) } }
+            if (index in uris.indices) {
+                loadVlcTrackAtIndex(ctx, index, preservePositionMs = 0L)
+            }
+            return
+        }
         exoPlayer?.let { player ->
             if (index in 0 until player.mediaItemCount) {
                 player.seekTo(index, 0)
@@ -934,6 +1529,17 @@ class VideoPlayerInstance(
     }
 
     fun playNext() {
+        if (_playerState.value.isUsingLibVlc) {
+            val ctx = appContext ?: return
+            val uris = _playerState.value.playlist.ifEmpty { playlist.ifEmpty { listOf(uri) } }
+            when {
+                vlcPlaylistIndex + 1 < uris.size ->
+                    loadVlcTrackAtIndex(ctx, vlcPlaylistIndex + 1, preservePositionMs = 0L)
+                _playerState.value.repeatMode == Player.REPEAT_MODE_ALL && uris.isNotEmpty() ->
+                    loadVlcTrackAtIndex(ctx, 0, preservePositionMs = 0L)
+            }
+            return
+        }
         exoPlayer?.let { player ->
             if (player.hasNextMediaItem()) {
                 player.seekToNextMediaItem()
@@ -946,6 +1552,17 @@ class VideoPlayerInstance(
     }
 
     fun playPrevious() {
+        if (_playerState.value.isUsingLibVlc) {
+            val ctx = appContext ?: return
+            val uris = _playerState.value.playlist.ifEmpty { playlist.ifEmpty { listOf(uri) } }
+            when {
+                vlcPlaylistIndex - 1 >= 0 ->
+                    loadVlcTrackAtIndex(ctx, vlcPlaylistIndex - 1, preservePositionMs = 0L)
+                _playerState.value.repeatMode == Player.REPEAT_MODE_ALL && uris.isNotEmpty() ->
+                    loadVlcTrackAtIndex(ctx, uris.lastIndex, preservePositionMs = 0L)
+            }
+            return
+        }
         exoPlayer?.let { player ->
             if (player.hasPreviousMediaItem()) {
                 player.seekToPreviousMediaItem()
@@ -963,9 +1580,509 @@ class VideoPlayerInstance(
 
     fun getPlayer() = exoPlayer
 
+    fun getActiveVideoWidth(): Int =
+        if (_playerState.value.isUsingLibVlc) _playerState.value.vlcVideoWidth else (exoPlayer?.videoSize?.width ?: 0)
+
+    fun getActiveVideoHeight(): Int =
+        if (_playerState.value.isUsingLibVlc) _playerState.value.vlcVideoHeight else (exoPlayer?.videoSize?.height ?: 0)
+
+    fun promptOrSwitchToLibVlc(context: Context, hwReason: String? = null) {
+        appContext = context.applicationContext
+        if (VlcEngine.isInstalled(context)) {
+            switchToLibVlc(context)
+        } else {
+            exoPlayer?.pause()
+            _playerState.update {
+                it.copy(
+                    showLibVlcDownloadDialog = true,
+                    libVlcHwErrorReason = hwReason ?: it.libVlcHwErrorReason
+                )
+            }
+        }
+    }
+
+    fun dismissLibVlcPrompt() {
+        _playerState.update { it.copy(showLibVlcDownloadDialog = false) }
+    }
+
+    fun tryBuiltInFfmpegFallback(context: Context) {
+        _playerState.update { it.copy(showLibVlcDownloadDialog = false) }
+        setDecoderMode(context, VideoDecoderMode.SOFTWARE)
+    }
+
+    fun switchToLibVlc(
+        context: Context,
+        preservePositionMs: Long? = null,
+        preserveIndex: Int? = null
+    ) {
+        val appCtx = context.applicationContext
+        appContext = appCtx
+
+        val pos = preservePositionMs
+            ?: exoPlayer?.currentPosition?.coerceAtLeast(0L)
+            ?: vlcPlayer?.time?.coerceAtLeast(0L)
+            ?: _playerState.value.currentPosition
+        val idx = preserveIndex
+            ?: exoPlayer?.currentMediaItemIndex
+            ?: _playerState.value.currentPlaylistIndex
+
+        CoroutineScope(Dispatchers.Main).launch {
+            try {
+                exoPlayer?.release()
+                exoPlayer = null
+                releaseVlc()
+
+                val options = arrayListOf(
+                    "--aout=opensles",
+                    "--audio-time-stretch",
+                    "--avcodec-hw=none"
+                )
+                val createdLib = VlcEngine.createLibVlc(appCtx, options)
+                if (createdLib == null) {
+                    VlcEngine.refreshState(appCtx)
+                    _playerState.update {
+                        it.copy(
+                            isUsingLibVlc = false,
+                            isLoading = false,
+                            showLibVlcDownloadDialog = true,
+                            libVlcHwErrorReason = "LibVLC binaries could not be loaded."
+                        )
+                    }
+                    return@launch
+                }
+                libVlc = createdLib
+
+                // releaseVlc() above bumped the generation; events from this player carry the new one.
+                val generation = vlcGeneration
+                val player = VlcMediaPlayer(createdLib).apply {
+                    rate = _playerState.value.playbackSpeed
+                    volume = if (_playerState.value.isMuted) 0 else (vlcVolumeLevel * 100f).toInt()
+                    setEventListener { event -> onVlcEventFromNative(generation, event) }
+                }
+                vlcPlayer = player
+
+                _playerState.update {
+                    it.copy(
+                        isUsingLibVlc = true,
+                        usePlatformPlayerFallback = false,
+                        showLibVlcDownloadDialog = false,
+                        playbackErrorTitle = null,
+                        playbackErrorDetails = null,
+                        codecDiagnosticLog = null,
+                        isLoading = true,
+                        isReady = false,
+                        activeDecoderLabel = "LibVLC (SW)",
+                        playlist = playlist.ifEmpty { listOf(uri) }
+                    )
+                }
+
+                ensureNotificationHelper(appCtx)
+                startPositionTracking()
+
+                // Bind the video surface BEFORE starting playback. Compose creates the VLCVideoLayout
+                // on its next frame, so when it isn't there yet we defer play() until it attaches
+                // (with a timeout so playback still starts if the layout never shows up).
+                val start = { loadVlcTrackAtIndex(appCtx, idx, preservePositionMs = pos) }
+                val layout = attachedVlcLayout
+                if (layout != null) {
+                    attachLayoutInternal(player, layout)
+                    start()
+                } else {
+                    pendingVlcStart = start
+                    mainHandler.postDelayed({
+                        if (generation == vlcGeneration) runPendingVlcStart()
+                    }, VLC_LAYOUT_WAIT_MS)
+                }
+            } catch (t: Throwable) {
+                if (t is CancellationException) throw t
+                reportVlcFailure(t)
+            }
+        }
+    }
+
+    fun attachVlcVideoLayout(layout: VLCVideoLayout) {
+        attachedVlcLayout = layout
+        val player = vlcPlayer
+        // factory{} and update{} both call this. Only (re)bind when the layout actually changed,
+        // otherwise a playing player has its video output torn down and rebuilt on every call.
+        if (player != null && vlcBoundLayout !== layout) {
+            attachLayoutInternal(player, layout)
+        }
+        if (vlcBoundLayout === layout || player == null) {
+            runPendingVlcStart()
+        }
+    }
+
+    fun detachVlcVideoLayout(layout: VLCVideoLayout) {
+        if (attachedVlcLayout === layout) {
+            attachedVlcLayout = null
+            runCatching { layout.removeOnLayoutChangeListener(vlcLayoutChangeListener) }
+            if (vlcBoundLayout === layout) {
+                vlcBoundLayout = null
+                runCatching { vlcPlayer?.detachViews() }
+            }
+        }
+    }
+
+    private fun attachLayoutInternal(player: VlcMediaPlayer, layout: VLCVideoLayout) {
+        val bound = runCatching {
+            player.detachViews()
+            player.attachViews(layout, null, false, false)
+        }.onFailure { Log.w(TAG, "LibVLC attachViews failed", it) }.isSuccess
+        vlcBoundLayout = if (bound) layout else null
+        // Single shared listener, re-registered idempotently: no listener pile-up per attach.
+        layout.removeOnLayoutChangeListener(vlcLayoutChangeListener)
+        layout.addOnLayoutChangeListener(vlcLayoutChangeListener)
+    }
+
+    private fun runPendingVlcStart() {
+        val start = pendingVlcStart ?: return
+        pendingVlcStart = null
+        runCatching { start() }.onFailure { reportVlcFailure(it) }
+    }
+
+    /** Last-resort handler: shows the normal error overlay instead of taking the whole app down. */
+    private fun reportVlcFailure(t: Throwable) {
+        Log.e(TAG, "LibVLC playback setup failed", t)
+        releaseVlc()
+        _playerState.update {
+            it.copy(
+                isUsingLibVlc = false,
+                isLoading = false,
+                isReady = false,
+                isPlaying = false,
+                playbackErrorTitle = "LibVLC Error",
+                playbackErrorDetails = "LibVLC could not start: ${t.message ?: t.javaClass.simpleName}",
+                codecDiagnosticLog = "${t.javaClass.name}: ${t.message}"
+            )
+        }
+    }
+
+    private fun loadVlcTrackAtIndex(
+        context: Context,
+        index: Int,
+        preservePositionMs: Long?
+    ) {
+        val lib = libVlc ?: return
+        val player = vlcPlayer ?: return
+        val uris = _playerState.value.playlist.ifEmpty { playlist.ifEmpty { listOf(uri) } }
+        val safeIdx = index.coerceIn(0, uris.lastIndex)
+        val itemUri = uris[safeIdx]
+        vlcPlaylistIndex = safeIdx
+
+        val trackTitle = if (itemUri.scheme == "file") {
+            itemUri.path?.let { File(it).name } ?: itemUri.name
+        } else {
+            itemUri.name
+        } ?: globalClass.getString(R.string.unknown)
+
+        val (subs, selectedSub) = discoverSubtitlesForVideo(context, itemUri)
+        val startPos = preservePositionMs?.takeIf { it > 0L } ?: savedPositionFor(itemUri)
+        pendingVlcSeekPositionMs = startPos
+
+        runCatching { player.stop() }
+        vlcOpenedMedia?.close()
+        vlcOpenedMedia = null
+
+        val opened = VlcMediaSourceHelper.openMedia(
+            context = context,
+            libVLC = lib,
+            uri = itemUri,
+            forceSoftwareDecoding = true
+        )
+        if (opened == null) {
+            _playerState.update {
+                it.copy(
+                    isLoading = false,
+                    isReady = false,
+                    playbackErrorTitle = "File Access Error",
+                    playbackErrorDetails = "LibVLC could not open this media URI: $itemUri"
+                )
+            }
+            return
+        }
+        vlcOpenedMedia = opened
+        player.media = opened.media
+        if (selectedSub != null) {
+            player.addSlave(IMedia.Slave.Type.Subtitle, selectedSub.uri, true)
+        }
+
+        _playerState.update {
+            it.copy(
+                currentPlaylistIndex = safeIdx,
+                title = trackTitle,
+                currentPosition = 0L,
+                availableSubtitles = subs,
+                selectedSubtitleUri = selectedSub?.uri,
+                subtitlesEnabled = true,
+                subtitleDelayMs = 0L,
+                isLoading = true,
+                playbackErrorTitle = null,
+                playbackErrorDetails = null
+            )
+        }
+        acquireVlcPlaybackResources(context)
+        player.play()
+        archiveSession?.let { session ->
+            ArchiveMediaQueueManager.prefetchWindow(session, safeIdx, windowSize = 2)
+        }
+        updateNotification()
+    }
+
+    /**
+     * Entry point for LibVLC's event callback. Runs on LibVLC's own thread ("VlcObject"), so it only
+     * filters and forwards: calling back into LibVLC from here can deadlock/spin that thread, which
+     * is what pinned a core at ~94% and blocked the main thread until the system raised an ANR.
+     */
+    private fun onVlcEventFromNative(generation: Int, event: VlcMediaPlayer.Event) {
+        when (event.type) {
+            // Fires many times a second; position/duration are already polled by startPositionTracking().
+            VlcMediaPlayer.Event.TimeChanged -> return
+
+            // Bursts of ES events collapse into one track refresh on the main thread.
+            VlcMediaPlayer.Event.ESAdded,
+            VlcMediaPlayer.Event.ESDeleted,
+            VlcMediaPlayer.Event.ESSelected -> {
+                if (vlcTrackRefreshPending.compareAndSet(false, true)) {
+                    mainHandler.post {
+                        vlcTrackRefreshPending.set(false)
+                        if (generation == vlcGeneration) refreshVlcTracks()
+                    }
+                }
+                return
+            }
+        }
+        mainHandler.post {
+            if (generation == vlcGeneration) handleVlcEvent(event)
+        }
+    }
+
+    private fun handleVlcEvent(event: VlcMediaPlayer.Event) {
+        when (event.type) {
+            VlcMediaPlayer.Event.Opening,
+            VlcMediaPlayer.Event.Buffering -> {
+                _playerState.update { it.copy(isLoading = event.buffering < 100f) }
+            }
+
+            VlcMediaPlayer.Event.Playing -> {
+                val seekPending = pendingVlcSeekPositionMs
+                if (seekPending > 0L) {
+                    pendingVlcSeekPositionMs = 0L
+                    vlcPlayer?.time = seekPending
+                }
+                vlcPlayer?.rate = _playerState.value.playbackSpeed
+                vlcPlayer?.currentVideoTrack?.let { vt ->
+                    _playerState.update {
+                        it.copy(
+                            vlcVideoWidth = vt.width.coerceAtLeast(0),
+                            vlcVideoHeight = vt.height.coerceAtLeast(0)
+                        )
+                    }
+                }
+                _playerState.update { it.copy(isLoading = false, isReady = true, isPlaying = true) }
+                refreshVlcTracks()
+                updateNotification()
+            }
+
+            VlcMediaPlayer.Event.Paused -> {
+                savePlaybackPosition()
+                _playerState.update { it.copy(isPlaying = false, isLoading = false) }
+                updateNotification()
+            }
+
+            VlcMediaPlayer.Event.EndReached -> {
+                _playerState.update { it.copy(isPlaying = false) }
+                when (_playerState.value.repeatMode) {
+                    Player.REPEAT_MODE_ONE -> {
+                        appContext?.let { loadVlcTrackAtIndex(it, vlcPlaylistIndex, preservePositionMs = 0L) }
+                    }
+                    else -> {
+                        val uris = _playerState.value.playlist.ifEmpty { playlist.ifEmpty { listOf(uri) } }
+                        if (vlcPlaylistIndex + 1 < uris.size || _playerState.value.repeatMode == Player.REPEAT_MODE_ALL) {
+                            playNext()
+                        } else {
+                            releaseVlcPlaybackResources()
+                            updateNotification()
+                        }
+                    }
+                }
+            }
+
+            VlcMediaPlayer.Event.EncounteredError -> {
+                releaseVlcPlaybackResources()
+                _playerState.update {
+                    it.copy(
+                        isLoading = false,
+                        isPlaying = false,
+                        playbackErrorTitle = "LibVLC Playback Error",
+                        playbackErrorDetails = "LibVLC could not play this media stream.",
+                        codecDiagnosticLog = "Decoder: LibVLC ${com.techflyers.compose.file.explorer.screen.viewer.media.vlc.VlcEngineManifest.VERSION}\nURI: ${currentItemUri()}"
+                    )
+                }
+            }
+
+            VlcMediaPlayer.Event.LengthChanged -> {
+                val dur = event.lengthChanged.coerceAtLeast(0L)
+                _playerState.update { it.copy(duration = dur) }
+            }
+
+            VlcMediaPlayer.Event.TimeChanged -> {
+                _playerState.update { it.copy(currentPosition = event.timeChanged.coerceAtLeast(0L)) }
+            }
+
+            VlcMediaPlayer.Event.ESAdded,
+            VlcMediaPlayer.Event.ESDeleted,
+            VlcMediaPlayer.Event.ESSelected -> {
+                refreshVlcTracks()
+            }
+        }
+    }
+
+    private fun refreshVlcTracks() {
+        val player = vlcPlayer ?: return
+        val curAudioId = player.audioTrack
+        val curSpuId = player.spuTrack
+        val audioOpts = player.audioTracks
+            ?.filter { it.id != -1 }
+            ?.map { desc ->
+                MediaTrackOption(
+                    group = null,
+                    trackIndex = desc.id,
+                    label = desc.name ?: "Audio #${desc.id}",
+                    isSelected = desc.id == curAudioId,
+                    vlcTrackId = desc.id
+                )
+            } ?: emptyList()
+
+        val spuOpts = player.spuTracks
+            ?.filter { it.id != -1 }
+            ?.map { desc ->
+                MediaTrackOption(
+                    group = null,
+                    trackIndex = desc.id,
+                    label = desc.name ?: "Subtitle #${desc.id}",
+                    isSelected = desc.id == curSpuId,
+                    vlcTrackId = desc.id
+                )
+            } ?: emptyList()
+
+        _playerState.update {
+            it.copy(
+                audioTracks = audioOpts,
+                embeddedSubtitleTracks = spuOpts
+            )
+        }
+    }
+
+    private fun acquireVlcPlaybackResources(context: Context) {
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+        if (am != null) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val req = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AndroidAudioAttributes.Builder()
+                            .setUsage(AndroidAudioAttributes.USAGE_MEDIA)
+                            .setContentType(AndroidAudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build()
+                    )
+                    .build()
+                vlcAudioFocusRequest = req
+                am.requestAudioFocus(req)
+            }
+        }
+        val pm = context.getSystemService(Context.POWER_SERVICE) as? PowerManager
+        if (pm != null && vlcWakeLock == null) {
+            vlcWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Prism:LibVlcVideoWakeLock").apply {
+                setReferenceCounted(false)
+                acquire(3 * 60 * 60 * 1000L)
+            }
+        }
+    }
+
+    private fun releaseVlcPlaybackResources() {
+        appContext?.let { ctx ->
+            val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vlcAudioFocusRequest?.let { req -> am?.abandonAudioFocusRequest(req) }
+            }
+            vlcAudioFocusRequest = null
+        }
+        vlcWakeLock?.let { wl ->
+            runCatching { if (wl.isHeld) wl.release() }
+        }
+        vlcWakeLock = null
+    }
+
+    /**
+     * Tears LibVLC down without ever blocking the main thread.
+     * Main thread: invalidate queued events, drop the fields, unbind the (UI-owned) views.
+     * Worker thread: stop() -> release() -> media release -> LibVLC release, in that order.
+     */
+    private fun releaseVlc() {
+        releaseVlcPlaybackResources()
+        vlcGeneration++ // any event already queued for the old player is now ignored
+        pendingVlcStart = null
+
+        val player = vlcPlayer
+        val opened = vlcOpenedMedia
+        val lib = libVlc
+        vlcPlayer = null
+        vlcOpenedMedia = null
+        libVlc = null
+        attachedVlcLayout = null
+        vlcBoundLayout = null
+
+        if (player == null && opened == null && lib == null) return
+
+        player?.let {
+            runCatching { it.setEventListener(null) }
+            runCatching { it.detachViews() } // touches Views, so it stays on the main thread
+        }
+        vlcReleaseExecutor.execute {
+            player?.let { p ->
+                runCatching { p.stop() }
+                runCatching { p.release() }
+            }
+            runCatching { opened?.close() }
+            lib?.let { runCatching { it.release() } }
+        }
+    }
+
+    private fun ensureNotificationHelper(context: Context) {
+        if (mediaNotificationHelper == null) {
+            mediaNotificationHelper = MediaNotificationHelper(
+                context = context,
+                sessionTag = "PrismVideo",
+                notificationId = 1002,
+                targetActivityClass = VideoPlayerActivity::class.java,
+                initialUri = uri,
+                instanceId = id,
+                onPlayPause = { playPause() },
+                onNext = { playNext() },
+                onPrevious = { playPrevious() },
+                onSeekTo = { pos -> seekTo(pos) },
+                onStop = {
+                    exoPlayer?.stop()
+                    vlcPlayer?.stop()
+                    _playerState.update { it.copy(isPlaying = false) }
+                }
+            )
+        }
+    }
+
     private fun updateNotification() {
-        val player = exoPlayer ?: return
         val state = _playerState.value
+        val posMs: Long
+        val durMs: Long
+        if (state.isUsingLibVlc) {
+            val vlc = vlcPlayer ?: return
+            posMs = vlc.time.coerceAtLeast(0L)
+            durMs = vlc.length.coerceAtLeast(0L)
+        } else {
+            val player = exoPlayer ?: return
+            posMs = player.currentPosition
+            durMs = player.duration.takeIf { it isNot TIME_UNSET } ?: 0L
+        }
         val title = state.title.ifEmpty {
             val curUri = playlist.getOrNull(state.currentPlaylistIndex) ?: uri
             curUri.lastPathSegment ?: globalClass.getString(R.string.unknown)
@@ -981,12 +2098,14 @@ class VideoPlayerInstance(
             isPlaying = state.isPlaying,
             hasPrevious = hasPrev,
             hasNext = hasNext,
-            positionMs = player.currentPosition,
-            durationMs = player.duration.takeIf { it isNot TIME_UNSET } ?: 0L
+            positionMs = posMs,
+            durationMs = durMs
         )
     }
 
     override fun onClose() {
+        savePlaybackPosition()
+        releaseVlc()
         appContext = null
         positionTrackingJob?.cancel()
         mediaNotificationHelper?.release()

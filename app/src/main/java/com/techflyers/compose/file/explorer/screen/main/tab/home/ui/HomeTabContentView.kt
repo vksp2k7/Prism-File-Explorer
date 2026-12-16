@@ -13,7 +13,6 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
@@ -30,11 +29,10 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.ArrowOutward
 import androidx.compose.material.icons.rounded.Bookmark
-import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
-import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material3.Checkbox
 import com.techflyers.compose.file.explorer.screen.main.tab.files.ui.dialog.SearchDialog
 import androidx.compose.material3.AlertDialog
@@ -63,9 +61,38 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.material3.LocalContentColor
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
+import androidx.compose.ui.semantics.semantics
+import java.io.File
+import androidx.compose.material.icons.rounded.Block
+import androidx.compose.material.icons.rounded.Book
+import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Cloud
+import androidx.compose.material.icons.rounded.Code
+import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.Folder
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Movie
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material.icons.rounded.Photo
+import androidx.compose.material.icons.rounded.School
+import androidx.compose.material.icons.rounded.SportsEsports
+import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.Work
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
-import com.google.gson.Gson
+import com.techflyers.compose.file.explorer.common.appJson
 import com.techflyers.compose.file.explorer.App.Companion.globalClass
 import com.techflyers.compose.file.explorer.App.Companion.logger
 import com.techflyers.compose.file.explorer.R
@@ -103,6 +130,9 @@ import androidx.compose.foundation.OverscrollConfiguration
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.asPaddingValues
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -121,12 +151,11 @@ import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.pulltorefresh.PullToRefreshDefaults
 import androidx.compose.material3.pulltorefresh.rememberPullToRefreshState
 import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
-import com.google.accompanist.systemuicontroller.rememberSystemUiController
+import com.techflyers.compose.file.explorer.common.ui.DialogStatusBar
 import sh.calvin.reorderable.ReorderableItem
 import sh.calvin.reorderable.rememberReorderableLazyListState
 
@@ -158,10 +187,7 @@ fun ColumnScope.HomeTabContentView(tab: HomeTab) {
     LaunchedEffect(tab.id) {
         val config = withContext(Dispatchers.IO) {
             try {
-                Gson().fromJson(
-                    globalClass.preferencesManager.homeTabLayout,
-                    HomeLayout::class.java
-                )
+                appJson.decodeFromString<HomeLayout>(globalClass.preferencesManager.homeTabLayout)
             } catch (e: Exception) {
                 logger.logError(e)
                 getDefaultHomeLayout()
@@ -214,11 +240,11 @@ fun ColumnScope.HomeTabContentView(tab: HomeTab) {
 
             scope.launch {
                 if (isAllDisabled) {
-                    globalClass.preferencesManager.homeTabLayout = Gson().toJson(
+                    globalClass.preferencesManager.homeTabLayout = appJson.encodeToString(
                         getDefaultHomeLayout(true)
                     )
                 } else {
-                    globalClass.preferencesManager.homeTabLayout = Gson().toJson(
+                    globalClass.preferencesManager.homeTabLayout = appJson.encodeToString(
                         HomeLayout(sections)
                     )
                 }
@@ -242,7 +268,10 @@ fun ColumnScope.HomeTabContentView(tab: HomeTab) {
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(homeScroll)
-                .fastScrollbar(homeScroll),
+                .fastScrollbar(homeScroll)
+                // Space after the last section, whichever it is, so it clears the gesture bar; the
+                // navigation-bar inset can read 0 here while the bar is still drawn over the content.
+                .padding(bottom = WindowInsets.navigationBars.asPaddingValues().calculateBottomPadding() + 24.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             enabledSections.forEach { section ->
@@ -310,7 +339,9 @@ fun ColumnScope.HomeTabContentView(tab: HomeTab) {
                     }
 
                     HomeSectionType.RECYCLE_BIN -> {
-                        RecycleBinSection(mainActivityManager = mainActivityManager)
+                        if (!preferencesManager.disableRecycleBin) {
+                            RecycleBinSection(mainActivityManager = mainActivityManager)
+                        }
                     }
 
                     HomeSectionType.JUMP_TO_PATH -> {
@@ -363,8 +394,8 @@ fun PinnedFilesSection(
     mainActivityManager: MainActivityManager
 ) {
     val context = LocalContext.current
-    var renameTarget by remember { mutableStateOf<LocalFileHolder?>(null) }
-    var shortcutNameInput by remember { mutableStateOf("") }
+    var editTarget by remember { mutableStateOf<LocalFileHolder?>(null) }
+    var adding by remember { mutableStateOf(false) }
     val pinnedFiles = remember {
         mutableStateListOf<LocalFileHolder>().apply {
             addAll(tab.pinnedFiles)
@@ -376,7 +407,8 @@ fun PinnedFilesSection(
         pinnedFiles.addAll(tab.pinnedFiles)
     }
 
-    if (pinnedFiles.isNotEmpty()) {
+    // The header shows even with nothing pinned, so the + button stays reachable.
+    run {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -393,15 +425,26 @@ fun PinnedFilesSection(
 
             var showReorderDialog by remember { mutableStateOf(false) }
 
-            IconButton(
-                onClick = { showReorderDialog = true },
-                modifier = Modifier.size(28.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Reorder,
-                    contentDescription = stringResource(R.string.reorder_pinned_files),
-                    tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
-                )
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                IconButton(onClick = { adding = true }, modifier = Modifier.size(28.dp)) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = stringResource(R.string.pin_to_home_tab),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                }
+                if (pinnedFiles.size > 1) {
+                    IconButton(
+                        onClick = { showReorderDialog = true },
+                        modifier = Modifier.size(28.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Reorder,
+                            contentDescription = stringResource(R.string.reorder_pinned_files),
+                            tint = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f)
+                        )
+                    }
+                }
             }
 
             if (showReorderDialog) {
@@ -420,168 +463,108 @@ fun PinnedFilesSection(
             }
         }
 
-        Column(
-            modifier = Modifier
-                .animateContentSize()
-                .fillMaxWidth()
-                .padding(horizontal = 12.dp)
-                .background(
-                    shape = RoundedCornerShape(12.dp),
-                    color = MaterialTheme.colorScheme.surfaceContainerLow
-                )
-                .border(
-                    width = 0.5.dp,
-                    color = MaterialTheme.colorScheme.surfaceContainerHighest,
-                    shape = RoundedCornerShape(12.dp)
-                )
-                .clip(RoundedCornerShape(12.dp))
-        ) {
-            pinnedFiles.forEachIndexed { index, it ->
-                var showDeleteOption by remember(it.uniquePath) { mutableStateOf(false) }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(IntrinsicSize.Min),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .combinedClickable(
-                                onClick = {
-                                    if (showDeleteOption) {
-                                        showDeleteOption = false
-                                    } else if (it.isFile()) {
-                                        it.open(
-                                            context = context,
-                                            anonymous = false,
-                                            skipSupportedExtensions = !globalClass.preferencesManager.useBuiltInViewer,
-                                            customMimeType = null
-                                        )
-                                    } else {
-                                        mainActivityManager.replaceCurrentTabWith(FilesTab(it), keepCurrentTabAsParent = true)
-                                    }
-                                },
-                                onLongClick = {
-                                    showDeleteOption = !showDeleteOption
+        val prefs = globalClass.preferencesManager
+        val names = prefs.pinnedFileNames
+        val icons = prefs.pinnedFileIcons
+        val colors = prefs.pinnedFileColors
+        Column(Modifier.animateContentSize().fillMaxWidth().padding(horizontal = 12.dp)) {
+            pinnedFiles.chunked(3).forEach { rowItems ->
+                Row(Modifier.fillMaxWidth()) {
+                    rowItems.forEach { item ->
+                        val accent = colors[item.uniquePath]?.toIntOrNull()?.let { Color(it) }
+                        val customIcon = icons[item.uniquePath]?.let { key -> TileIcons.firstOrNull { it.first == key }?.third }
+                        HomeTile(
+                            name = names[item.uniquePath] ?: item.displayName,
+                            modifier = Modifier.weight(1f),
+                            accent = accent,
+                            onLongClickLabel = stringResource(R.string.customize_pinned_item),
+                            onLongClick = { editTarget = item },
+                            onClick = {
+                                if (item.isFile()) {
+                                    item.open(
+                                        context = context,
+                                        anonymous = false,
+                                        skipSupportedExtensions = !prefs.useBuiltInViewer,
+                                        customMimeType = null
+                                    )
+                                } else {
+                                    mainActivityManager.replaceCurrentTabWith(FilesTab(item), keepCurrentTabAsParent = true)
                                 }
-                            )
-                            .padding(12.dp)
-                            .padding(end = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        var canUseCoil by remember(it.uniquePath) {
-                            mutableStateOf(canUseCoil(it))
-                        }
-                        if (canUseCoil) {
-                            AsyncImage(
-                                modifier = Modifier
-                                    .size(45.dp)
-                                    .clip(RoundedCornerShape(12.dp)),
-                                model = ImageRequest
-                                    .Builder(globalClass)
-                                    .data(it)
-                                    .build(),
-                                filterQuality = FilterQuality.Low,
-                                contentScale = ContentScale.Fit,
-                                contentDescription = null,
-                                onError = { canUseCoil = false }
-                            )
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .size(45.dp)
-                                    .clip(RoundedCornerShape(12.dp)),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                FileContentIcon(it)
                             }
-                        }
-                        Space(size = 8.dp)
-                        Text(
-                            text = globalClass.preferencesManager.pinnedFileNames[it.uniquePath]
-                                ?: it.displayName,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    AnimatedVisibility(visible = showDeleteOption) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .background(color = MaterialTheme.colorScheme.surfaceContainerHighest)
                         ) {
-                            IconButton(
-                                onClick = {
-                                    shortcutNameInput = globalClass.preferencesManager.pinnedFileNames[it.uniquePath]
-                                        ?: it.displayName
-                                    renameTarget = it
-                                    showDeleteOption = false
-                                },
-                                modifier = Modifier.size(48.dp)
-                            ) {
+                            if (customIcon != null || accent != null) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Edit,
-                                    contentDescription = stringResource(R.string.rename_shortcut),
-                                    tint = MaterialTheme.colorScheme.primary
+                                    imageVector = customIcon ?: if (item.isFile()) Icons.Rounded.Description else Icons.Rounded.Folder,
+                                    contentDescription = null,
+                                    tint = accent ?: LocalContentColor.current
                                 )
-                            }
-                            IconButton(
-                                onClick = {
-                                    pinnedFiles.remove(it)
-                                    tab.removePinnedFile(it)
-                                },
-                                modifier = Modifier
-                                    .size(48.dp)
-                                    .background(color = MaterialTheme.colorScheme.errorContainer)
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.Delete,
-                                    contentDescription = stringResource(R.string.remove_shortcut),
-                                    tint = MaterialTheme.colorScheme.onErrorContainer
-                                )
+                            } else {
+                                FileContentIcon(item)
                             }
                         }
                     }
+                    repeat(3 - rowItems.size) { Spacer(Modifier.weight(1f)) }
                 }
-                if (index != pinnedFiles.lastIndex) HorizontalDivider(thickness = 0.5.dp)
             }
         }
     }
-    renameTarget?.let { target ->
-        AlertDialog(
-            onDismissRequest = { renameTarget = null },
-            title = { Text(stringResource(R.string.rename_shortcut)) },
-            text = {
-                OutlinedTextField(
-                    value = shortcutNameInput,
-                    onValueChange = { shortcutNameInput = it },
-                    label = { Text(stringResource(R.string.shortcut_name)) },
-                    singleLine = true
-                )
+
+    if (adding) {
+        val prefs = globalClass.preferencesManager
+        CustomizeTileDialog(
+            title = stringResource(R.string.pin_to_home_tab),
+            currentPath = "",
+            currentName = "",
+            currentIcon = null,
+            currentColor = null,
+            takenPaths = prefs.pinnedFiles.toSet(),
+            onDismiss = { adding = false },
+            onSave = { path, name, iconKey, color ->
+                val customName = name.trim().takeIf { it.isNotEmpty() && it != File(path).name }
+                prefs.pinnedFiles = prefs.pinnedFiles + path
+                val holder = LocalFileHolder(File(path))
+                tab.pinnedFiles.add(holder)
+                pinnedFiles.add(holder)
+                if (customName != null) prefs.pinnedFileNames = prefs.pinnedFileNames + (path to customName)
+                if (iconKey != null) prefs.pinnedFileIcons = prefs.pinnedFileIcons + (path to iconKey)
+                if (color != null) prefs.pinnedFileColors = prefs.pinnedFileColors + (path to color.toString())
+                adding = false
+            }
+        )
+    }
+
+    editTarget?.let { target ->
+        val prefs = globalClass.preferencesManager
+        val oldPath = target.uniquePath
+        CustomizeTileDialog(
+            title = stringResource(R.string.customize_pinned_item),
+            currentPath = oldPath,
+            currentName = prefs.pinnedFileNames[oldPath] ?: target.displayName,
+            currentIcon = prefs.pinnedFileIcons[oldPath],
+            currentColor = prefs.pinnedFileColors[oldPath]?.toIntOrNull(),
+            takenPaths = prefs.pinnedFiles.toSet() - oldPath,
+            onDismiss = { editTarget = null },
+            onRemove = {
+                pinnedFiles.remove(target)
+                tab.removePinnedFile(target)
+                editTarget = null
             },
-            confirmButton = {
-                TextButton(
-                    onClick = {
-                        val displayName = shortcutNameInput.trim().ifEmpty { target.displayName }
-                        val names = globalClass.preferencesManager.pinnedFileNames.toMutableMap()
-                        if (displayName == target.displayName) {
-                            names.remove(target.uniquePath)
-                        } else {
-                            names[target.uniquePath] = displayName
-                        }
-                        globalClass.preferencesManager.pinnedFileNames = names
-                        FilesTab.updateHomeScreenShortcutLabel(context, target, displayName)
-                        renameTarget = null
-                    }
-                ) {
-                    Text(stringResource(R.string.apply))
+            onSave = { path, name, iconKey, color ->
+                val customName = name.trim().takeIf { it.isNotEmpty() && it != File(path).name }
+                if (path != oldPath) {
+                    // Keep the tile's place in the list; unpinFiles drops the old path's name, icon and color.
+                    val order = prefs.pinnedFiles.map { if (it == oldPath) path else it }
+                    prefs.unpinFiles(listOf(oldPath))
+                    prefs.pinnedFiles = order
+                    val moved = LocalFileHolder(File(path))
+                    pinnedFiles.replaceAll { if (it.uniquePath == oldPath) moved else it }
+                    tab.pinnedFiles.replaceAll { if (it.uniquePath == oldPath) moved else it }
                 }
-            },
-            dismissButton = {
-                TextButton(onClick = { renameTarget = null }) {
-                    Text(stringResource(R.string.cancel))
-                }
+                prefs.pinnedFileNames = if (customName == null) prefs.pinnedFileNames - path else prefs.pinnedFileNames + (path to customName)
+                prefs.pinnedFileIcons = if (iconKey == null) prefs.pinnedFileIcons - path else prefs.pinnedFileIcons + (path to iconKey)
+                prefs.pinnedFileColors = if (color == null) prefs.pinnedFileColors - path else prefs.pinnedFileColors + (path to color.toString())
+                if (path == oldPath) FilesTab.updateHomeScreenShortcutLabel(context, target, customName ?: target.displayName)
+                editTarget = null
             }
         )
     }
@@ -886,22 +869,47 @@ private fun HomeCategoryTile(
             Text(text = category.name, maxLines = 1)
         }
     } else {
-        Column(
-            modifier = tileModifier,
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center
-        ) {
-            Icon(
-                modifier = Modifier.padding(8.dp),
-                imageVector = category.icon,
-                contentDescription = null
-            )
-            Text(
-                modifier = Modifier.basicMarquee(velocity = 90.dp),
-                text = category.name,
-                maxLines = 1
-            )
+        HomeTile(name = category.name, modifier = modifier, onClick = category.onClick) {
+            Icon(imageVector = category.icon, contentDescription = null)
         }
+    }
+}
+
+/** Square tile used by Categories and Pinned Files: icon above a marquee name. */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun HomeTile(
+    name: String,
+    modifier: Modifier,
+    onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
+    onLongClickLabel: String? = null,
+    accent: Color? = null,
+    icon: @Composable () -> Unit
+) {
+    Column(
+        modifier = modifier
+            .padding(4.dp)
+            .background(
+                shape = RoundedCornerShape(8.dp),
+                color = accent?.copy(alpha = 0.15f) ?: MaterialTheme.colorScheme.surfaceContainerLow
+            )
+            .border(
+                width = 0.5.dp,
+                color = accent?.copy(alpha = 0.5f) ?: MaterialTheme.colorScheme.surfaceContainerHighest,
+                shape = RoundedCornerShape(8.dp)
+            )
+            .combinedClickable(onClick = onClick, onLongClick = onLongClick, onLongClickLabel = onLongClickLabel)
+            .padding(8.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.Center
+    ) {
+        Box(Modifier.padding(8.dp).size(24.dp), contentAlignment = Alignment.Center) { icon() }
+        Text(
+            modifier = Modifier.basicMarquee(velocity = 90.dp),
+            text = name,
+            maxLines = 1
+        )
     }
 }
 
@@ -939,9 +947,15 @@ private fun StorageSection(
                 )
                 .clip(RoundedCornerShape(12.dp))
         ) {
+            val ctx = androidx.compose.ui.platform.LocalContext.current
             storageList.forEachIndexed { index, device ->
-                StorageDeviceView(storageDevice = device) {
-                    mainActivityManager.replaceCurrentTabWith(FilesTab(device.contentHolder), keepCurrentTabAsParent = true)
+                StorageDeviceView(
+                    storageDevice = device,
+                    onEject = device.usbVolumeId?.let { volId ->
+                        { mainActivityManager.ejectUsbStorageDevice(volId) }
+                    }
+                ) {
+                    mainActivityManager.openStorageDevice(ctx, device)
                 }
                 if (index != storageList.lastIndex) HorizontalDivider(thickness = 0.5.dp)
             }
@@ -980,6 +994,150 @@ private fun BookmarksSection(
             }
         }
     }
+}
+
+/** Icons offered for pinned home tiles: saved key, spoken label, icon. Keys are persisted, so never rename one. */
+private val TileIcons: List<Triple<String, String, ImageVector>> = listOf(
+    Triple("folder", "Folder", Icons.Rounded.Folder),
+    Triple("star", "Star", Icons.Rounded.Star),
+    Triple("favorite", "Heart", Icons.Rounded.Favorite),
+    Triple("home", "Home", Icons.Rounded.Home),
+    Triple("work", "Work", Icons.Rounded.Work),
+    Triple("school", "School", Icons.Rounded.School),
+    Triple("book", "Book", Icons.Rounded.Book),
+    Triple("description", "Document", Icons.Rounded.Description),
+    Triple("photo", "Photo", Icons.Rounded.Photo),
+    Triple("movie", "Movie", Icons.Rounded.Movie),
+    Triple("music", "Music", Icons.Rounded.MusicNote),
+    Triple("download", "Download", Icons.Rounded.Download),
+    Triple("code", "Code", Icons.Rounded.Code),
+    Triple("cloud", "Cloud", Icons.Rounded.Cloud),
+    Triple("games", "Games", Icons.Rounded.SportsEsports),
+    Triple("lock", "Lock", Icons.Rounded.Lock)
+)
+
+private val TileColors: List<Pair<String, Color>> = listOf(
+    "Red" to Color(0xFFE57373),
+    "Orange" to Color(0xFFFFB74D),
+    "Yellow" to Color(0xFFFFD54F),
+    "Green" to Color(0xFF81C784),
+    "Teal" to Color(0xFF4DB6AC),
+    "Blue" to Color(0xFF64B5F6),
+    "Purple" to Color(0xFF9575CD),
+    "Pink" to Color(0xFFF06292)
+)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CustomizeTileDialog(
+    title: String,
+    currentPath: String,
+    currentName: String,
+    currentIcon: String?,
+    currentColor: Int?,
+    onDismiss: () -> Unit,
+    takenPaths: Set<String>,
+    onRemove: (() -> Unit)? = null,
+    onSave: (path: String, name: String, iconKey: String?, color: Int?) -> Unit
+) {
+    var path by remember { mutableStateOf(currentPath) }
+    var name by remember { mutableStateOf(currentName) }
+    val cleanPath = path.trim().let { if (it.length > 1) it.trimEnd('/') else it }
+    val pathError = when {
+        cleanPath.isEmpty() -> null
+        !cleanPath.startsWith("/") || !File(cleanPath).exists() -> R.string.invalid_path
+        cleanPath in takenPaths -> R.string.folder_already_bookmarked
+        else -> null
+    }
+    var iconKey by remember { mutableStateOf(currentIcon) }
+    var color by remember { mutableStateOf(currentColor) }
+
+    @Composable
+    fun Swatch(selected: Boolean, label: String, onClick: () -> Unit, content: @Composable () -> Unit) {
+        Box(
+            modifier = Modifier
+                .padding(4.dp)
+                .size(44.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .border(
+                    width = if (selected) 2.dp else 0.5.dp,
+                    color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant,
+                    shape = RoundedCornerShape(12.dp)
+                )
+                .clickable(onClickLabel = label, onClick = onClick)
+                .semantics { contentDescription = label; this.selected = selected },
+            contentAlignment = Alignment.Center
+        ) { content() }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(title) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = path,
+                    onValueChange = { path = it },
+                    label = { Text(stringResource(R.string.path)) },
+                    placeholder = { Text("/storage/emulated/0/...") },
+                    isError = pathError != null,
+                    supportingText = pathError?.let { { Text(stringResource(it)) } },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Space(size = 8.dp)
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text(stringResource(R.string.name)) },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                Space(size = 16.dp)
+                Text(stringResource(R.string.icon), style = MaterialTheme.typography.labelLarge)
+                FlowRow {
+                    Swatch(iconKey == null, stringResource(R.string.default_text), { iconKey = null }) {
+                        Icon(Icons.Rounded.Block, contentDescription = null)
+                    }
+                    TileIcons.forEach { (key, label, vector) ->
+                        Swatch(iconKey == key, label, { iconKey = key }) {
+                            Icon(vector, contentDescription = null, tint = color?.let { Color(it) } ?: LocalContentColor.current)
+                        }
+                    }
+                }
+                Space(size = 16.dp)
+                Text(stringResource(R.string.color), style = MaterialTheme.typography.labelLarge)
+                FlowRow {
+                    Swatch(color == null, stringResource(R.string.default_text), { color = null }) {
+                        Icon(Icons.Rounded.Block, contentDescription = null)
+                    }
+                    TileColors.forEach { (label, swatch) ->
+                        val argb = swatch.toArgb()
+                        Swatch(color == argb, label, { color = argb }) {
+                            Box(Modifier.size(28.dp).background(swatch, CircleShape)) {
+                                if (color == argb) Icon(Icons.Rounded.Check, null, tint = Color.Black, modifier = Modifier.align(Alignment.Center))
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = { onSave(cleanPath, name, iconKey, color) },
+                enabled = cleanPath.isNotEmpty() && pathError == null
+            ) { Text(stringResource(R.string.confirm)) }
+        },
+        dismissButton = {
+            Row {
+                if (onRemove != null) {
+                    TextButton(onClick = onRemove) {
+                        Text(stringResource(R.string.unpin_from_home_tab), color = MaterialTheme.colorScheme.error)
+                    }
+                }
+                TextButton(onClick = onDismiss) { Text(stringResource(R.string.cancel)) }
+            }
+        }
+    )
 }
 
 @Composable
@@ -1064,11 +1222,7 @@ fun ReorderPinnedFilesDialog(
     ) {
         val color = MaterialTheme.colorScheme.surfaceContainerHigh
         val useDarkIcons = !isSystemInDarkTheme()
-        val systemUiController = rememberSystemUiController()
-        DisposableEffect(systemUiController, useDarkIcons) {
-            systemUiController.setStatusBarColor(color = color, darkIcons = useDarkIcons)
-            onDispose {}
-        }
+        DialogStatusBar(color = color, darkIcons = useDarkIcons)
 
         Scaffold(
             topBar = {
@@ -1211,11 +1365,7 @@ fun CustomizeCategoriesDialog(
     ) {
         val color = MaterialTheme.colorScheme.surfaceContainerHigh
         val useDarkIcons = !isSystemInDarkTheme()
-        val systemUiController = rememberSystemUiController()
-        DisposableEffect(systemUiController, useDarkIcons) {
-            systemUiController.setStatusBarColor(color = color, darkIcons = useDarkIcons)
-            onDispose {}
-        }
+        DialogStatusBar(color = color, darkIcons = useDarkIcons)
 
         Scaffold(
             topBar = {

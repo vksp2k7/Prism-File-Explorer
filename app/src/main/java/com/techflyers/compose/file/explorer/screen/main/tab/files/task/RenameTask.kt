@@ -8,6 +8,7 @@ import com.techflyers.compose.file.explorer.common.toFormattedDate
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ContentHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.LocalFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.RemoteFileHolder
+import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.UsbFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ZipFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.misc.FileMimeType.apkFileType
 import com.techflyers.compose.file.explorer.screen.main.tab.files.service.remote.RemotePaths
@@ -146,6 +147,7 @@ class RenameTask(val sourceContent: List<ContentHolder>) : Task() {
             is LocalFileHolder -> handleLocalFileRenaming()
             is ShizukuFileHolder -> handleShizukuFileRenaming()
             is RemoteFileHolder -> handleRemoteFileRenaming()
+            is UsbFileHolder -> handleUsbFileRenaming()
             else -> {
                 markAsFailed(globalClass.getString(R.string.unsupported_source_type))
                 return
@@ -209,15 +211,25 @@ class RenameTask(val sourceContent: List<ContentHolder>) : Task() {
                     val localFile = itemToRename.source as LocalFileHolder
                     val newFile = File(itemToRename.newPath)
 
-                    var renamed = localFile.file.renameTo(newFile)
-                    if (!renamed && localFile.file.name.equals(newFile.name, ignoreCase = true)) {
-                        val tempFile = File(localFile.file.parentFile, "${localFile.file.name}_tmp_${System.currentTimeMillis()}")
-                        if (localFile.file.renameTo(tempFile)) {
-                            renamed = tempFile.renameTo(newFile)
-                            if (!renamed) {
-                                tempFile.renameTo(localFile.file)
+                    var renamed = false
+                    if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(localFile.file)) {
+                        renamed = localFile.file.renameTo(newFile)
+                        if (!renamed && localFile.file.name.equals(newFile.name, ignoreCase = true)) {
+                            val tempFile = File(localFile.file.parentFile, "${localFile.file.name}_tmp_${System.currentTimeMillis()}")
+                            if (localFile.file.renameTo(tempFile)) {
+                                renamed = tempFile.renameTo(newFile)
+                                if (!renamed) {
+                                    tempFile.renameTo(localFile.file)
+                                }
                             }
                         }
+                    }
+                    if (!renamed && com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(localFile.file)) {
+                        renamed = com.techflyers.compose.file.explorer.saf.SafStorageManager.rename(
+                            source = localFile.file,
+                            destination = newFile,
+                            promptIfNeeded = true
+                        )
                     }
                     if (!renamed && ShizukuManager.isPrivileged) {
                         renamed = ShizukuManager.rename(localFile.uniquePath, itemToRename.newPath)
@@ -225,6 +237,9 @@ class RenameTask(val sourceContent: List<ContentHolder>) : Task() {
 
                     if (renamed) {
                         com.techflyers.compose.file.explorer.screen.main.tab.files.provider.StorageProvider.notifyFileMutated(newFile)
+                        if (globalClass.preferencesManager.bookmarks.contains(localFile.uniquePath)) {
+                            globalClass.preferencesManager.replaceBookmarkPath(localFile.uniquePath, newFile.path)
+                        }
                         itemToRename.status = TaskContentStatus.SUCCESS
                     } else {
                         val reason = com.techflyers.compose.file.explorer.common.FileOperationError.diagnosePathError(
@@ -342,7 +357,12 @@ class RenameTask(val sourceContent: List<ContentHolder>) : Task() {
             }
 
             // Create temp file for safe operations
-            tempFile = File(sourceZipFile.parent, "${sourceZipFile.nameWithoutExtension}_temp.zip")
+            val useSafForZip = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(sourceZipFile)
+            tempFile = if (useSafForZip) {
+                File(globalClass.cleanOnExitDir.file, "${sourceZipFile.nameWithoutExtension}_temp_${System.currentTimeMillis()}.zip")
+            } else {
+                File(sourceZipFile.parent, "${sourceZipFile.nameWithoutExtension}_temp.zip")
+            }
 
             // Create a map of old paths to new paths for all items to rename
             val renameMap = mutableMapOf<String, String>()
@@ -456,15 +476,29 @@ class RenameTask(val sourceContent: List<ContentHolder>) : Task() {
             }
 
             // Replace the original file with the new one
-            if (!sourceZipFile.delete()) {
-                throw Exception(globalClass.getString(R.string.failed_to_delete_original_zip_file))
-            }
+            if (useSafForZip) {
+                if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                        source = tempFile,
+                        destination = sourceZipFile,
+                        overwrite = true,
+                        promptIfNeeded = true
+                    )
+                ) {
+                    throw Exception(globalClass.getString(R.string.failed_to_replace_original_zip_file))
+                }
+                tempFile.delete()
+                tempFile = null
+            } else {
+                if (!sourceZipFile.delete()) {
+                    throw Exception(globalClass.getString(R.string.failed_to_delete_original_zip_file))
+                }
 
-            if (!tempFile.renameTo(sourceZipFile)) {
-                throw Exception(globalClass.getString(R.string.failed_to_replace_original_zip_file))
-            }
+                if (!tempFile.renameTo(sourceZipFile)) {
+                    throw Exception(globalClass.getString(R.string.failed_to_replace_original_zip_file))
+                }
 
-            tempFile = null // Successfully renamed, don't delete in finally
+                tempFile = null // Successfully renamed, don't delete in finally
+            }
 
             // Mark any remaining pending items as successful (for folders without zip entries)
             pendingContent.filter { it.status == TaskContentStatus.PENDING }.forEach { item ->
@@ -532,6 +566,66 @@ class RenameTask(val sourceContent: List<ContentHolder>) : Task() {
         }
     }
 
+    private fun handleUsbFileRenaming() {
+        pendingContent.forEachIndexed { index, itemToRename ->
+            if (aborted) {
+                markAsAborted()
+                return
+            }
+
+            if (itemToRename.status == TaskContentStatus.PENDING) {
+                val progressPercent = (index.toFloat() / pendingContent.size).coerceIn(0f, 0.99f)
+                val pct = (progressPercent * 100).toInt()
+
+                progressMonitor.apply {
+                    contentName = itemToRename.source.displayName
+                    remainingContent = pendingContent.size - (index + 1)
+                    progress = progressPercent
+                    processName = "${globalClass.getString(R.string.renaming)} ($pct%)"
+                }
+
+                try {
+                    val usb = itemToRename.source as UsbFileHolder
+                    val renamed = if (usb.usbPath.equals(itemToRename.newPath, ignoreCase = true) &&
+                        usb.usbPath != itemToRename.newPath
+                    ) {
+                        val parentDir = usb.usbPath.substringBeforeLast('/', "").ifEmpty { "/" }
+                        val tmpName = ".prism_ren_${System.currentTimeMillis()}_${index}"
+                        val tmpPath = if (parentDir == "/") "/$tmpName" else "$parentDir/$tmpName"
+                        if (usb.volume.rename(usb.usbPath, tmpPath)) {
+                            val secondOk = usb.volume.rename(tmpPath, itemToRename.newPath)
+                            if (!secondOk) {
+                                usb.volume.rename(tmpPath, usb.usbPath)
+                            }
+                            secondOk
+                        } else {
+                            false
+                        }
+                    } else {
+                        usb.volume.rename(usb.usbPath, itemToRename.newPath)
+                    }
+                    if (!renamed) {
+                        throw Exception(
+                            if (usb.volume.isReadOnly) "USB volume is mounted read-only"
+                            else "Failed to rename '${usb.displayName}'"
+                        )
+                    }
+                    usb.volume.sync()
+                    itemToRename.status = TaskContentStatus.SUCCESS
+                } catch (e: Exception) {
+                    logger.logError(e)
+                    markAsFailed(
+                        globalClass.resources.getString(
+                            R.string.task_summary_failed,
+                            e.message ?: emptyString
+                        )
+                    )
+                    return
+                }
+            }
+        }
+    }
+
     override suspend fun continueTask() {
         if (parameters == null) {
             markAsFailed(globalClass.getString(R.string.unable_to_continue_task))
@@ -549,6 +643,23 @@ class RenameTask(val sourceContent: List<ContentHolder>) : Task() {
         newName: String,
         index: Int,
     ): String {
+        if (content is UsbFileHolder) {
+            val parentPath = content.usbPath.substringBeforeLast('/', "").ifEmpty { "/" }
+            val resolvedName = if (sourceContent.size == 1) {
+                newName
+            } else {
+                content.displayName.transformFileName(
+                    newName = newName,
+                    index = index,
+                    textToFind = parameters!!.toFind,
+                    replaceText = parameters!!.toReplace,
+                    useRegex = parameters!!.useRegex,
+                    onLastModified = { content.lastModified }
+                )
+            }
+            return if (parentPath == "/") "/$resolvedName" else "$parentPath/$resolvedName"
+        }
+
         if (content is RemoteFileHolder) {
             val parentPath = RemotePaths.parent(content.remotePath) ?: "/"
             if (sourceContent.size == 1) {

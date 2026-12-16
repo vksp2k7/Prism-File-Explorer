@@ -31,20 +31,20 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.ExposedDropdownMenu
 import androidx.compose.material3.ExposedDropdownMenuBox
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.MenuAnchorType
+import androidx.compose.material3.ExposedDropdownMenuAnchorType
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TextField
 import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -63,12 +63,13 @@ import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.TextFieldValue
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
-import com.google.accompanist.systemuicontroller.rememberSystemUiController
+import com.techflyers.compose.file.explorer.common.ui.DialogStatusBar
 import com.techflyers.compose.file.explorer.App.Companion.globalClass
 import com.techflyers.compose.file.explorer.R
 import androidx.compose.foundation.layout.width
@@ -246,7 +247,14 @@ fun RenameDialog(
                                         executeRename()
                                     }
                                 },
-                                label = { Text(text = stringResource(R.string.name)) },
+                                label = {
+                                    Text(
+                                        text = stringResource(R.string.name),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        softWrap = false
+                                    )
+                                },
                                 singleLine = false,
                                 minLines = 1,
                                 maxLines = 5,
@@ -271,7 +279,7 @@ fun RenameDialog(
                         } else {
                             Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                verticalArrangement = Arrangement.spacedBy(10.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
                                 TextField(
                                     modifier = Modifier
@@ -310,7 +318,14 @@ fun RenameDialog(
                                             }
                                         }
                                     },
-                                    label = { Text(text = stringResource(R.string.name)) },
+                                    label = {
+                                    Text(
+                                        text = stringResource(R.string.name),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        softWrap = false
+                                    )
+                                },
                                     singleLine = false,
                                     minLines = 1,
                                     maxLines = 5,
@@ -369,7 +384,15 @@ fun RenameDialog(
                                             executeRename()
                                         }
                                     },
-                                    label = { Text(text = stringResource(R.string.extension)) },
+                                    prefix = { Text(".") },
+                                    label = {
+                                        Text(
+                                            text = stringResource(R.string.extension),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            softWrap = false
+                                        )
+                                    },
                                     singleLine = true,
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
                                     keyboardActions = KeyboardActions(
@@ -532,11 +555,7 @@ fun AdvanceRenameDialog(
         )
     ) {
         val color = MaterialTheme.colorScheme.surfaceContainerHigh
-        val systemUiController = rememberSystemUiController()
-        DisposableEffect(systemUiController, useDarkIcons) {
-            systemUiController.setStatusBarColor(color = color, darkIcons = useDarkIcons)
-            onDispose {}
-        }
+        DialogStatusBar(color = color, darkIcons = useDarkIcons)
 
         Card(
             modifier = Modifier
@@ -744,7 +763,7 @@ fun AdvanceRenameDialog(
                         ) {
                             TextButton(
                                 onClick = {},
-                                modifier = Modifier.menuAnchor(MenuAnchorType.PrimaryNotEditable)
+                                modifier = Modifier.menuAnchor(ExposedDropdownMenuAnchorType.PrimaryNotEditable)
                             ) {
                                 Icon(
                                     imageVector = Icons.AutoMirrored.Rounded.Sort,
@@ -754,7 +773,7 @@ fun AdvanceRenameDialog(
                                 Text(currentSortingOption)
                             }
                             ExposedDropdownMenu(
-                                matchTextFieldWidth = false,
+                                matchAnchorWidth = false,
                                 expanded = showSortingOptions,
                                 onDismissRequest = { showSortingOptions = false }
                             ) {

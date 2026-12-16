@@ -1,5 +1,8 @@
 package com.techflyers.compose.file.explorer.screen.main.tab.files.ui.dialog
 
+import com.techflyers.compose.file.explorer.screen.viewer.pdf.ui.dialog.PdfToMarkdownDialog
+import androidx.compose.material.icons.rounded.Description
+import android.net.Uri
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -13,6 +16,7 @@ import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FileCopy
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -64,6 +68,7 @@ import com.techflyers.compose.file.explorer.common.ui.BottomSheetDialog
 import com.techflyers.compose.file.explorer.common.ui.Space
 import com.techflyers.compose.file.explorer.screen.main.tab.files.FilesTab
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.LocalFileHolder
+import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.UsbFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.VirtualFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ZipFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.misc.DefaultOpeningMethods
@@ -275,24 +280,17 @@ fun FileOptionsMenuDialog(
                     fun RenderTopAction(actionId: String) {
                         when (actionId) {
                             BottomBarSelectionAction.SELECT_ALL.id -> {
+                                val isAllSelected = tab.dragSelectionVersion >= 0 && tab.areAllVisibleFilesSelected()
                                 IconButton(
                                     modifier = Modifier.weight(1f),
                                     onClick = {
                                         onDismissRequest()
-                                        if (tab.selectedFiles.size == tab.activeFolderContent.size) {
-                                            tab.unselectAllFiles()
-                                        } else {
-                                            tab.unselectAllFiles(false)
-                                            tab.activeFolderContent.forEach {
-                                                tab.selectedFiles[it.uniquePath] = it
-                                            }
-                                            tab.quickReloadFiles()
-                                        }
+                                        tab.selectAllFiles(invertIfAllSelected = true)
                                     }
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.SelectAll,
-                                        contentDescription = stringResource(R.string.select_all)
+                                        contentDescription = stringResource(if (isAllSelected) R.string.deselect_all else R.string.select_all)
                                     )
                                 }
                             }
@@ -576,16 +574,23 @@ fun FileOptionsMenuDialog(
             }
 
             if (tab.activeFolder is VirtualFileHolder && (tab.activeFolder as VirtualFileHolder).type == VirtualFileHolder.BOOKMARKS) {
+                if (targetFiles.size == 1) {
+                    val target = targetFiles.first()
+                    FileOption(
+                        Icons.Rounded.Edit,
+                        stringResource(R.string.rename)
+                    ) {
+                        onDismissRequest()
+                        tab.toggleRenameBookmarkDialog(target)
+                    }
+                }
                 FileOption(
                     Icons.Rounded.BookmarkAdd,
                     stringResource(R.string.remove_from_bookmarks)
                 ) {
                     onDismissRequest()
                     val toRemove = targetFiles.map { it.uniquePath }
-                    val newBookmarks = globalClass.preferencesManager.bookmarks.filter {
-                        !toRemove.contains(it)
-                    }
-                    globalClass.preferencesManager.bookmarks = newBookmarks.toSet()
+                    toRemove.forEach { globalClass.preferencesManager.removeBookmark(it) }
                     tab.unselectAllFiles()
                     tab.reloadFiles()
                 }
@@ -602,6 +607,17 @@ fun FileOptionsMenuDialog(
                 }
             }
 
+            if (targetFiles.isNotEmpty()) {
+                val allPinnedInTab = targetFiles.all { tab.isPinned(it) }
+                FileOption(
+                    Icons.Rounded.PushPin,
+                    if (allPinnedInTab) "Unpin from top" else "Pin to top"
+                ) {
+                    onDismissRequest()
+                    tab.togglePin(targetFiles)
+                }
+            }
+
             val isPinable = targetFiles.isNotEmpty() && targetFiles.all { it is LocalFileHolder }
             if (isPinable) {
                 val pinnedFiles = globalClass.preferencesManager.pinnedFiles
@@ -612,10 +628,7 @@ fun FileOptionsMenuDialog(
                         stringResource(R.string.unpin_from_home_tab)
                     ) {
                         onDismissRequest()
-                        val oldList = globalClass.preferencesManager.pinnedFiles
-                        globalClass.preferencesManager.pinnedFiles = oldList - targetFiles.map { it.uniquePath }.toSet()
-                        globalClass.preferencesManager.pinnedFileNames =
-                            globalClass.preferencesManager.pinnedFileNames - targetFiles.map { it.uniquePath }.toSet()
+                        globalClass.preferencesManager.unpinFiles(targetFiles.map { it.uniquePath })
                         globalClass.showMsg(R.string.done)
                         tab.unselectAllFiles()
                     }
@@ -687,7 +700,7 @@ fun FileOptionsMenuDialog(
                     }
                 }
 
-                if (apkBundleFileType.contains(targetContentHolder.file.extension)) {
+                if (targetContentHolder.isApkBundle()) {
                     FileOption(Icons.Rounded.Merge, stringResource(R.string.convert_to_apk)) {
                         onDismissRequest()
                         globalClass.taskManager.addTaskAndRun(
@@ -701,7 +714,7 @@ fun FileOptionsMenuDialog(
                 }
             }
 
-            if (tab.activeFolder !is ZipFileHolder) {
+            if (tab.activeFolder is LocalFileHolder) {
                 FileOption(Icons.Rounded.Compress, stringResource(R.string.compress)) {
                     CompressTask(targetFiles).let { task ->
                         globalClass.taskManager.addTask(task, false)
@@ -710,10 +723,18 @@ fun FileOptionsMenuDialog(
                     onDismissRequest()
                     tab.unselectAllFiles()
                 }
+            }
 
+            if (tab.activeFolder !is ZipFileHolder) {
                 val isArchive = targetFiles.isNotEmpty() && targetFiles.all {
-                    it is LocalFileHolder &&
-                        com.techflyers.compose.file.explorer.screen.main.tab.files.zip.ArchiveManager.isSupportedArchiveFile(it.file)
+                    when (it) {
+                        is LocalFileHolder -> com.techflyers.compose.file.explorer.screen.main.tab.files.zip.ArchiveManager.isSupportedArchiveFile(it.file)
+                        is UsbFileHolder -> !it.isFolder && (
+                            com.techflyers.compose.file.explorer.screen.main.tab.files.zip.ArchiveManager.isNativeArchivePath(it.displayName) ||
+                                com.techflyers.compose.file.explorer.screen.main.tab.files.zip.ArchiveManager.isNativeArchive(it.extension)
+                            )
+                        else -> false
+                    }
                 }
 
                 if (isArchive) {
@@ -778,9 +799,9 @@ fun FileOptionsMenuDialog(
                 }
             }
 
-            val imageExtensions = listOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "svg")
+            val imageExtensions = listOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif", "jxl", "svg")
             val isAllImages = selectedFilesCount >= 2 && targetFiles.all {
-                it.isFile() && it.extension.lowercase() in imageExtensions
+                it is LocalFileHolder && it.isFile() && it.extension.lowercase() in imageExtensions
             }
 
             if (isAllImages) {
@@ -803,7 +824,7 @@ fun FileOptionsMenuDialog(
             }
 
             val hasImageFiles = selectedFilesCount >= 1 && targetFiles.all {
-                it.isFile() && it.extension.lowercase() in imageExtensions
+                it is LocalFileHolder && it.isFile() && it.extension.lowercase() in imageExtensions
             }
 
             if (hasImageFiles) {
@@ -844,7 +865,7 @@ fun FileOptionsMenuDialog(
             }
 
             val isAllPdfs = selectedFilesCount >= 2 && targetFiles.all {
-                it.isFile() && it.extension.lowercase() == "pdf"
+                it is LocalFileHolder && it.isFile() && it.extension.lowercase() == "pdf"
             }
 
             if (isAllPdfs) {
@@ -866,9 +887,36 @@ fun FileOptionsMenuDialog(
                 }
             }
 
+            if (isSingleFile && targetContentHolder is LocalFileHolder &&
+                targetContentHolder.file.extension.equals("pdf", ignoreCase = true)
+            ) {
+                var showMarkdownDialog by remember { mutableStateOf(false) }
+                FileOption(Icons.Rounded.Description, stringResource(R.string.convert_to_markdown)) {
+                    showMarkdownDialog = true
+                }
+
+                if (showMarkdownDialog) {
+                    PdfToMarkdownDialog(
+                        sourceUri = Uri.fromFile(targetContentHolder.file),
+                        pdfName = targetContentHolder.file.name,
+                        saveFolder = targetContentHolder.file.parentFile,
+                        onSaved = {
+                            showMarkdownDialog = false
+                            tab.unselectAllFiles()
+                            tab.reloadFiles()
+                            onDismissRequest()
+                        },
+                        onDismiss = {
+                            showMarkdownDialog = false
+                            onDismissRequest()
+                        }
+                    )
+                }
+            }
+
             val audioExtensions = listOf("mp3", "m4a", "aac", "wav", "flac", "ogg", "wma")
             val isAllAudio = selectedFilesCount >= 2 && targetFiles.all {
-                it.isFile() && it.extension.lowercase() in audioExtensions
+                it is LocalFileHolder && it.isFile() && it.extension.lowercase() in audioExtensions
             }
 
             if (isAllAudio) {
@@ -892,7 +940,7 @@ fun FileOptionsMenuDialog(
 
             val videoExtensions = listOf("mp4", "mkv", "mov", "webm", "3gp", "avi", "ts")
             val isAllVideo = selectedFilesCount >= 2 && targetFiles.all {
-                it.isFile() && it.extension.lowercase() in videoExtensions
+                it is LocalFileHolder && it.isFile() && it.extension.lowercase() in videoExtensions
             }
 
             if (isAllVideo) {

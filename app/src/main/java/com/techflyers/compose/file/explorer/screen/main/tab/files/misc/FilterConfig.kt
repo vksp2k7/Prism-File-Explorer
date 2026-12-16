@@ -24,11 +24,12 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import com.google.gson.Gson
-import com.google.gson.reflect.TypeToken
 import com.techflyers.compose.file.explorer.App.Companion.globalClass
+import com.techflyers.compose.file.explorer.common.appJson
+import com.techflyers.compose.file.explorer.common.fromJson
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ContentHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.VirtualFileHolder
+import kotlinx.serialization.Serializable
 
 enum class FilterScope {
     GENERAL,
@@ -36,13 +37,17 @@ enum class FilterScope {
     CATEGORY
 }
 
+@Serializable
 data class CustomFilterItem(
     val id: String,
     val name: String,
     val extensions: List<String>,
     val isEnabled: Boolean = true
 ) {
+    fun isTimeFilter(): Boolean = "__time__" in extensions || id == "time"
+
     fun matches(item: ContentHolder): Boolean {
+        if (isTimeFilter()) return false
         val normalizedExts = extensions.map { it.lowercase().trim().removePrefix(".") }.filter { it.isNotEmpty() }
         if ("__folder__" in normalizedExts || "folder" in normalizedExts || "folders" in normalizedExts) {
             if (item.isFolder) return true
@@ -57,11 +62,8 @@ data class CustomFilterItem(
 }
 
 object FilterConfigManager {
-    private val gson = Gson()
-    private val listType = object : TypeToken<List<CustomFilterItem>>() {}.type
-    private val categoryMapType = object : TypeToken<Map<String, List<CustomFilterItem>>>() {}.type
-
     fun defaultGeneralFilters(): List<CustomFilterItem> = listOf(
+        CustomFilterItem("time", "Time", listOf("__time__"), true),
         CustomFilterItem("image", "Images", FileMimeType.imageFileType.toList(), true),
         CustomFilterItem("video", "Videos", FileMimeType.videoFileType.toList(), true),
         CustomFilterItem("audio", "Audio", FileMimeType.audioFileType.toList(), true),
@@ -132,37 +134,37 @@ object FilterConfigManager {
     fun getGeneralFilters(): List<CustomFilterItem> {
         val raw = globalClass.preferencesManager.generalFiltersConfigJson
         if (raw.isBlank()) return defaultGeneralFilters()
-        return runCatching {
-            gson.fromJson<List<CustomFilterItem>>(raw, listType)?.takeIf { it.isNotEmpty() }
-                ?: defaultGeneralFilters()
-        }.getOrElse { defaultGeneralFilters() }
+        val parsed = fromJson<List<CustomFilterItem>>(raw)?.takeIf { it.isNotEmpty() }
+            ?: return defaultGeneralFilters()
+        if (!globalClass.preferencesManager.timeFilterMigrated && parsed.none { it.isTimeFilter() }) {
+            globalClass.preferencesManager.timeFilterMigrated = true
+            val updated = listOf(CustomFilterItem("time", "Time", listOf("__time__"), true)) + parsed
+            saveGeneralFilters(updated)
+            return updated
+        }
+        return parsed
     }
 
     fun saveGeneralFilters(items: List<CustomFilterItem>) {
-        globalClass.preferencesManager.generalFiltersConfigJson = gson.toJson(items)
+        globalClass.preferencesManager.generalFiltersConfigJson = appJson.encodeToString(items)
     }
 
     fun getSearchFilters(): List<CustomFilterItem> {
         val raw = globalClass.preferencesManager.searchFiltersConfigJson
         if (raw.isBlank()) return defaultSearchFilters()
-        return runCatching {
-            gson.fromJson<List<CustomFilterItem>>(raw, listType)?.takeIf { it.isNotEmpty() }
-                ?: defaultSearchFilters()
-        }.getOrElse { defaultSearchFilters() }
+        return fromJson<List<CustomFilterItem>>(raw)?.takeIf { it.isNotEmpty() }
+            ?: defaultSearchFilters()
     }
 
     fun saveSearchFilters(items: List<CustomFilterItem>) {
-        globalClass.preferencesManager.searchFiltersConfigJson = gson.toJson(items)
+        globalClass.preferencesManager.searchFiltersConfigJson = appJson.encodeToString(items)
     }
 
     fun getCategoryFilters(categoryType: Int): List<CustomFilterItem> {
         val raw = globalClass.preferencesManager.categoryFiltersConfigJson
         if (raw.isNotBlank()) {
-            runCatching {
-                val map: Map<String, List<CustomFilterItem>>? = gson.fromJson(raw, categoryMapType)
-                val list = map?.get(categoryType.toString())
-                if (!list.isNullOrEmpty()) return list
-            }
+            val list = fromJson<Map<String, List<CustomFilterItem>>>(raw)?.get(categoryType.toString())
+            if (!list.isNullOrEmpty()) return list
         }
         return defaultCategoryFilters(categoryType)
     }
@@ -170,14 +172,12 @@ object FilterConfigManager {
     fun saveCategoryFilters(categoryType: Int, items: List<CustomFilterItem>) {
         val raw = globalClass.preferencesManager.categoryFiltersConfigJson
         val map: MutableMap<String, List<CustomFilterItem>> = if (raw.isNotBlank()) {
-            runCatching {
-                gson.fromJson<Map<String, List<CustomFilterItem>>>(raw, categoryMapType)?.toMutableMap()
-            }.getOrNull() ?: mutableMapOf()
+            fromJson<Map<String, List<CustomFilterItem>>>(raw)?.toMutableMap() ?: mutableMapOf()
         } else {
             mutableMapOf()
         }
         map[categoryType.toString()] = items
-        globalClass.preferencesManager.categoryFiltersConfigJson = gson.toJson(map)
+        globalClass.preferencesManager.categoryFiltersConfigJson = appJson.encodeToString<Map<String, List<CustomFilterItem>>>(map)
     }
 }
 
@@ -191,6 +191,8 @@ fun CompactFilterChip(
     selected: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
+    leadingIcon: (@Composable () -> Unit)? = null,
+    trailingIcon: (@Composable () -> Unit)? = null,
     onLongClick: (() -> Unit)? = null
 ) {
     val containerColor = if (selected) {
@@ -209,7 +211,7 @@ fun CompactFilterChip(
         MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)
     }
 
-    Box(
+    Row(
         modifier = modifier
             .heightIn(min = 26.dp)
             .clip(RoundedCornerShape(6.dp))
@@ -220,8 +222,12 @@ fun CompactFilterChip(
                 onLongClick = onLongClick
             )
             .padding(horizontal = 8.dp, vertical = 4.dp),
-        contentAlignment = Alignment.Center
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp)
     ) {
+        if (leadingIcon != null) {
+            leadingIcon()
+        }
         Text(
             text = label,
             fontSize = 12.sp,
@@ -230,6 +236,9 @@ fun CompactFilterChip(
             color = contentColor,
             maxLines = 1
         )
+        if (trailingIcon != null) {
+            trailingIcon()
+        }
     }
 }
 

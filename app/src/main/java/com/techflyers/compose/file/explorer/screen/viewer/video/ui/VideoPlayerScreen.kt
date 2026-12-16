@@ -8,7 +8,6 @@ import android.content.pm.ActivityInfo
 import android.content.res.Configuration
 import android.media.AudioManager
 import android.net.Uri
-import android.os.Build
 import android.util.TypedValue
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedVisibility
@@ -36,14 +35,19 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
@@ -73,7 +77,10 @@ import androidx.compose.material.icons.filled.SkipNext
 import androidx.compose.material.icons.filled.SkipPrevious
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.VideoLibrary
+import androidx.compose.material.icons.rounded.AutoMode
+import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.ClosedCaption
 import androidx.compose.material.icons.rounded.DeveloperBoard
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Info
@@ -83,8 +90,10 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Subtitles
 import androidx.compose.material.icons.rounded.SubtitlesOff
+import androidx.core.content.FileProvider
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -115,7 +124,6 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -142,11 +150,14 @@ import com.techflyers.compose.file.explorer.App.Companion.globalClass
 import com.techflyers.compose.file.explorer.R
 import com.techflyers.compose.file.explorer.common.showMsg
 import com.techflyers.compose.file.explorer.common.toFormattedTime
-import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.LocalFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.ui.dialog.ExtendedMetadataSheet
 import com.techflyers.compose.file.explorer.screen.main.tab.nfile_tools.ui.FileSelectionDialog
+import com.techflyers.compose.file.explorer.screen.preferences.constant.VideoDecoderMode
+import com.techflyers.compose.file.explorer.screen.viewer.media.vlc.LibVlcDownloadDialog
+import com.techflyers.compose.file.explorer.screen.viewer.media.vlc.VlcEngine
 import com.techflyers.compose.file.explorer.screen.viewer.video.VideoPlayerActivity
 import com.techflyers.compose.file.explorer.screen.viewer.video.VideoPlayerInstance
+import com.techflyers.compose.file.explorer.screen.viewer.video.model.MediaTrackOption
 import com.techflyers.compose.file.explorer.screen.viewer.video.model.SubtitleItem
 import com.techflyers.compose.file.explorer.screen.viewer.video.model.VideoPlayerState
 import kotlinx.coroutines.delay
@@ -240,6 +251,10 @@ fun VideoPlayerScreen(
             delay(3000)
             videoPlayerInstance.setControlsVisible(false)
         }
+    }
+
+    LaunchedEffect(playerState.showControls) {
+        (context as? VideoPlayerActivity)?.configureImmersiveWindow(playerState.showControls)
     }
 
     // ── Auto-hide floating unlock button after 3 seconds ──────────────────────
@@ -356,7 +371,29 @@ fun VideoPlayerScreen(
                 }
         ) {
             val activeVideoUri = playerState.playlist.getOrNull(playerState.currentPlaylistIndex) ?: videoUri
-            if (playerState.usePlatformPlayerFallback) {
+            if (playerState.isUsingLibVlc) {
+                AndroidView(
+                    factory = { ctx ->
+                        org.videolan.libvlc.util.VLCVideoLayout(ctx).also { layout ->
+                            videoPlayerInstance.attachVlcVideoLayout(layout)
+                        }
+                    },
+                    update = { layout ->
+                        videoPlayerInstance.attachVlcVideoLayout(layout)
+                    },
+                    onRelease = { layout ->
+                        videoPlayerInstance.detachVlcVideoLayout(layout)
+                    },
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer {
+                            scaleX = videoZoomScale
+                            scaleY = videoZoomScale
+                            translationX = videoZoomOffsetX
+                            translationY = videoZoomOffsetY
+                        }
+                )
+            } else if (playerState.usePlatformPlayerFallback) {
                 AndroidView(
                     factory = { ctx ->
                         android.widget.VideoView(ctx).apply {
@@ -559,6 +596,14 @@ fun VideoPlayerScreen(
                         videoPlayerInstance.toggleDecoderMode(context)
                         interactionCount++
                     },
+                    onSelectDecoderMode = { mode ->
+                        videoPlayerInstance.setDecoderMode(context, mode)
+                        interactionCount++
+                    },
+                    onSelectLibVlc = {
+                        videoPlayerInstance.promptOrSwitchToLibVlc(context)
+                        interactionCount++
+                    },
                     onRotateScreen = {
                         val act = context as? Activity
                         act?.let {
@@ -572,13 +617,18 @@ fun VideoPlayerScreen(
                         interactionCount++
                     },
                     onEnterPiP = {
-                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        val videoActivity = context as? VideoPlayerActivity
+                        if (videoActivity != null) {
+                            videoActivity.enterPipMode()
+                        } else {
                             try {
                                 val isPlayingNow = videoPlayerInstance.playerState.value.isPlaying
                                 val iconId = if (isPlayingNow) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
                                 val title = if (isPlayingNow) "Pause" else "Play"
 
-                                val intent = Intent("ACTION_MEDIA_CONTROL")
+                                val intent = Intent("ACTION_MEDIA_CONTROL").apply {
+                                    `package` = context.packageName
+                                }
                                 val pendingIntent = android.app.PendingIntent.getBroadcast(
                                     context,
                                     0,
@@ -597,6 +647,32 @@ fun VideoPlayerScreen(
                                 android.util.Log.e("VideoPlayerScreen", "Failed to enter PiP: ${e.message}")
                             }
                         }
+                    },
+                    onShare = {
+                        val targetUri = playerState.playlist.getOrNull(playerState.currentPlaylistIndex) ?: videoUri
+                        val shareUri = if (targetUri.scheme == "file") {
+                            val file = File(targetUri.path ?: "")
+                            if (file.exists()) {
+                                try {
+                                    FileProvider.getUriForFile(
+                                        context,
+                                        "${context.packageName}.provider",
+                                        file
+                                    )
+                                } catch (_: Exception) {
+                                    targetUri
+                                }
+                            } else targetUri
+                        } else targetUri
+                        val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                            type = "video/*"
+                            putExtra(Intent.EXTRA_STREAM, shareUri)
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        }
+                        context.startActivity(
+                            Intent.createChooser(shareIntent, context.getString(R.string.share))
+                        )
+                        interactionCount++
                     },
                     onPlaylistClick = {
                         showPlaylist = true
@@ -666,7 +742,10 @@ fun VideoPlayerScreen(
                 exit = fadeOut(animationSpec = tween(200)),
                 modifier = Modifier
                     .align(Alignment.TopStart)
-                    .windowInsetsPadding(WindowInsets.statusBars)
+                    .windowInsetsPadding(
+                        WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
+                    )
                     .padding(16.dp)
             ) {
                 IconButton(
@@ -762,6 +841,12 @@ fun VideoPlayerScreen(
                     onChangeTextSize = { sizeSp ->
                         videoPlayerInstance.setSubtitleTextSize(sizeSp)
                     },
+                    onSelectAudioTrack = { track -> videoPlayerInstance.selectAudioTrack(track) },
+                    onSelectEmbeddedSubtitle = { track ->
+                        videoPlayerInstance.selectEmbeddedSubtitle(track)
+                        showSubtitleSheet = false
+                    },
+                    onChangeSubtitleDelay = { ms -> videoPlayerInstance.setSubtitleDelay(context, ms) },
                     onDismiss = { showSubtitleSheet = false }
                 )
             }
@@ -844,7 +929,10 @@ fun VideoPlayerScreen(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier
                         .align(Alignment.BottomCenter)
-                        .windowInsetsPadding(WindowInsets.navigationBars)
+                        .windowInsetsPadding(
+                WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+            )
                         .padding(horizontal = 16.dp, vertical = 72.dp)
                 ) {
                     Row(
@@ -879,8 +967,26 @@ fun VideoPlayerScreen(
                 }
             }
 
+            if (playerState.showLibVlcDownloadDialog) {
+                LibVlcDownloadDialog(
+                    hwErrorSummary = playerState.libVlcHwErrorReason,
+                    secondaryFallbackLabel = if (playerState.decoderMode == VideoDecoderMode.HARDWARE) {
+                        "Try Built-in FFmpeg"
+                    } else null,
+                    onSecondaryFallback = {
+                        videoPlayerInstance.tryBuiltInFfmpegFallback(context)
+                    },
+                    onInstalledReady = {
+                        videoPlayerInstance.switchToLibVlc(context)
+                    },
+                    onDismiss = {
+                        videoPlayerInstance.dismissLibVlcPrompt()
+                    }
+                )
+            }
+
             // Codec / Playback Error Overlay (fixed button overflow with FlowRow & bounded scrollable diagnostics)
-            if (playerState.playbackErrorTitle != null && !playerState.isInPictureInPicture) {
+            if (playerState.playbackErrorTitle != null && !playerState.isInPictureInPicture && !playerState.showLibVlcDownloadDialog) {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
@@ -976,6 +1082,24 @@ fun VideoPlayerScreen(
                                         maxLines = 1,
                                         softWrap = false
                                     )
+                                }
+                                if (!playerState.isUsingLibVlc) {
+                                    val vlcReady = VlcEngine.isInstalled(context)
+                                    OutlinedButton(
+                                        onClick = {
+                                            videoPlayerInstance.promptOrSwitchToLibVlc(
+                                                context = context,
+                                                hwReason = playerState.libVlcHwErrorReason
+                                                    ?: playerState.playbackErrorDetails
+                                            )
+                                        }
+                                    ) {
+                                        Text(
+                                            text = if (vlcReady) "Play with LibVLC" else "Download LibVLC…",
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
                                 }
                                 if (!playerState.usePlatformPlayerFallback) {
                                     OutlinedButton(
@@ -1156,6 +1280,8 @@ fun VideoControls(
     onBackPressed: () -> Unit,
     onSpeedChange: (Float) -> Unit,
     onToggleDecoderMode: () -> Unit = {},
+    onSelectDecoderMode: (VideoDecoderMode) -> Unit = {},
+    onSelectLibVlc: () -> Unit = {},
     onRotateScreen: () -> Unit,
     onEnterPiP: () -> Unit,
     onPlaylistClick: () -> Unit,
@@ -1163,6 +1289,7 @@ fun VideoControls(
     onPlayNext: () -> Unit,
     onPlayPrevious: () -> Unit,
     onOpenWith: (() -> Unit)? = null,
+    onShare: () -> Unit = {},
     onInfoClick: () -> Unit = {},
     onDelete: () -> Unit,
     onLock: () -> Unit,
@@ -1226,12 +1353,15 @@ fun VideoControls(
                 onToggleMute = onToggleMute,
                 onSpeedChange = onSpeedChange,
                 onToggleDecoderMode = onToggleDecoderMode,
+                onSelectDecoderMode = onSelectDecoderMode,
+                onSelectLibVlc = onSelectLibVlc,
                 onSpeedMenuExpandedChanged = onSpeedMenuExpandedChanged,
                 onRotateScreen = onRotateScreen,
                 onEnterPiP = onEnterPiP,
                 onPlaylistClick = onPlaylistClick,
                 onSubtitleClick = onSubtitleClick,
                 onOpenWith = onOpenWith,
+                onShare = onShare,
                 onInfoClick = onInfoClick,
                 onDelete = onDelete,
                 onLock = onLock,
@@ -1324,12 +1454,15 @@ fun TopBar(
     onToggleMute: () -> Unit,
     onSpeedChange: (Float) -> Unit,
     onToggleDecoderMode: () -> Unit = {},
+    onSelectDecoderMode: (VideoDecoderMode) -> Unit = {},
+    onSelectLibVlc: () -> Unit = {},
     onSpeedMenuExpandedChanged: (Boolean) -> Unit = {},
     onRotateScreen: () -> Unit,
     onEnterPiP: () -> Unit,
     onPlaylistClick: () -> Unit,
     onSubtitleClick: () -> Unit = {},
     onOpenWith: (() -> Unit)? = null,
+    onShare: () -> Unit = {},
     onInfoClick: () -> Unit = {},
     onDelete: () -> Unit,
     onLock: () -> Unit,
@@ -1338,6 +1471,7 @@ fun TopBar(
     modifier: Modifier = Modifier,
 ) {
     var speedMenuExpanded by remember { mutableStateOf(false) }
+    var decoderMenuExpanded by remember { mutableStateOf(false) }
     var overflowMenuExpanded by remember { mutableStateOf(false) }
 
     val speedDisplay = if (playerState.playbackSpeed == playerState.playbackSpeed.toLong().toFloat()) {
@@ -1346,7 +1480,8 @@ fun TopBar(
         "${playerState.playbackSpeed}\u00d7"
     }
 
-    val hasActiveSub = playerState.subtitlesEnabled && playerState.selectedSubtitleUri != null
+    val hasActiveSub = playerState.subtitlesEnabled &&
+        (playerState.selectedSubtitleUri != null || playerState.embeddedSubtitleTracks.any { it.isSelected })
     val repeatIcon = if (playerState.repeatMode == Player.REPEAT_MODE_ONE) {
         Icons.Rounded.RepeatOne
     } else {
@@ -1359,6 +1494,24 @@ fun TopBar(
     }
     val lockDesc = stringResource(R.string.lock_controls)
     val metadataDesc = stringResource(R.string.extended_metadata)
+
+    val decoderBadge = when {
+        playerState.isUsingLibVlc -> "VLC"
+        playerState.decoderMode == VideoDecoderMode.AUTO -> if (playerState.preferSoftwareDecoder) "AUTO•SW" else "AUTO"
+        playerState.decoderMode == VideoDecoderMode.SOFTWARE -> "SW"
+        else -> "HW"
+    }
+    val decoderLabel = when {
+        playerState.isUsingLibVlc -> "Decoder: LibVLC (Software)"
+        playerState.decoderMode == VideoDecoderMode.AUTO -> "Decoder: Auto (${if (playerState.preferSoftwareDecoder) "SW Fallback" else "HW Priority"})"
+        playerState.decoderMode == VideoDecoderMode.SOFTWARE -> "Decoder: Software (FFmpeg)"
+        else -> "Decoder: Hardware (MediaCodec)"
+    }
+    val decoderIcon = when (playerState.decoderMode) {
+        VideoDecoderMode.AUTO -> Icons.Rounded.AutoMode
+        VideoDecoderMode.SOFTWARE -> Icons.Rounded.Memory
+        VideoDecoderMode.HARDWARE -> Icons.Rounded.DeveloperBoard
+    }
 
     val allActions = buildList {
         add(
@@ -1378,7 +1531,7 @@ fun TopBar(
         add(
             VideoTopBarAction(
                 id = "subtitles",
-                label = "Subtitles & Captions",
+                label = "Audio & Subtitles",
                 badgeText = if (hasActiveSub) "ON" else if (playerState.availableSubtitles.isNotEmpty()) "${playerState.availableSubtitles.size}" else null,
                 icon = if (playerState.subtitlesEnabled) Icons.Rounded.Subtitles else Icons.Rounded.SubtitlesOff,
                 tint = if (hasActiveSub) colorScheme.primary else Color.White,
@@ -1391,12 +1544,13 @@ fun TopBar(
         add(
             VideoTopBarAction(
                 id = "decoder",
-                label = if (playerState.preferSoftwareDecoder) "Decoder: Software (FFmpeg)" else "Decoder: Hardware",
-                badgeText = if (playerState.preferSoftwareDecoder) "SW" else "HW",
-                icon = if (playerState.preferSoftwareDecoder) Icons.Rounded.Memory else Icons.Rounded.DeveloperBoard,
-                tint = if (playerState.preferSoftwareDecoder) colorScheme.primary else Color.White,
+                label = decoderLabel,
+                badgeText = decoderBadge,
+                icon = decoderIcon,
+                tint = if (playerState.preferSoftwareDecoder || playerState.decoderMode == VideoDecoderMode.SOFTWARE) colorScheme.primary else Color.White,
                 onClick = {
-                    onToggleDecoderMode()
+                    decoderMenuExpanded = true
+                    onSpeedMenuExpandedChanged(true)
                     onUserInteraction()
                 }
             )
@@ -1412,19 +1566,17 @@ fun TopBar(
                 }
             )
         )
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            add(
-                VideoTopBarAction(
-                    id = "pip",
-                    label = "Picture in Picture",
-                    icon = Icons.Default.PictureInPicture,
-                    onClick = {
-                        onEnterPiP()
-                        onUserInteraction()
-                    }
-                )
+        add(
+            VideoTopBarAction(
+                id = "pip",
+                label = "Picture in Picture",
+                icon = Icons.Default.PictureInPicture,
+                onClick = {
+                    onEnterPiP()
+                    onUserInteraction()
+                }
             )
-        }
+        )
         if (playerState.playlist.size > 1) {
             add(
                 VideoTopBarAction(
@@ -1484,6 +1636,17 @@ fun TopBar(
                 }
             )
         )
+        add(
+            VideoTopBarAction(
+                id = "share",
+                label = "Share Video",
+                icon = Icons.Rounded.Share,
+                onClick = {
+                    onShare()
+                    onUserInteraction()
+                }
+            )
+        )
         onOpenWith?.let { openClick ->
             add(
                 VideoTopBarAction(
@@ -1521,7 +1684,10 @@ fun TopBar(
                     )
                 )
             )
-            .windowInsetsPadding(WindowInsets.statusBars)
+            .windowInsetsPadding(
+                WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top)
+            )
             .padding(horizontal = 4.dp, vertical = 4.dp)
     ) {
         // Reserve 48.dp for Back button + almeno 120.dp for Title + 16.dp spacing = 184.dp
@@ -1606,22 +1772,43 @@ fun TopBar(
                         )
                     }
                 } else if (action.id == "decoder") {
-                    Surface(
-                        onClick = action.onClick,
-                        shape = RoundedCornerShape(8.dp),
-                        color = if (playerState.preferSoftwareDecoder) {
-                            colorScheme.primary.copy(alpha = 0.22f)
-                        } else {
-                            Color.White.copy(alpha = 0.14f)
-                        },
-                        modifier = Modifier.padding(horizontal = 2.dp)
-                    ) {
-                        Text(
-                            text = action.badgeText ?: "SW",
-                            style = MaterialTheme.typography.labelMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = action.tint,
-                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    Box {
+                        Surface(
+                            onClick = action.onClick,
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (playerState.preferSoftwareDecoder) {
+                                colorScheme.primary.copy(alpha = 0.22f)
+                            } else {
+                                Color.White.copy(alpha = 0.14f)
+                            },
+                            modifier = Modifier.padding(horizontal = 2.dp)
+                        ) {
+                            Text(
+                                text = action.badgeText ?: "AUTO",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = action.tint,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                            )
+                        }
+                        DecoderModeDropdownMenu(
+                            expanded = decoderMenuExpanded,
+                            currentMode = playerState.decoderMode,
+                            isUsingLibVlc = playerState.isUsingLibVlc,
+                            onDismiss = {
+                                decoderMenuExpanded = false
+                                onSpeedMenuExpandedChanged(false)
+                            },
+                            onModeSelected = { selectedMode ->
+                                decoderMenuExpanded = false
+                                onSpeedMenuExpandedChanged(false)
+                                onSelectDecoderMode(selectedMode)
+                            },
+                            onSelectLibVlc = {
+                                decoderMenuExpanded = false
+                                onSpeedMenuExpandedChanged(false)
+                                onSelectLibVlc()
+                            }
                         )
                     }
                 } else {
@@ -1693,7 +1880,7 @@ fun TopBar(
                                 },
                                 onClick = {
                                     overflowMenuExpanded = false
-                                    if (action.id != "speed") {
+                                    if (action.id != "speed" && action.id != "decoder") {
                                         onSpeedMenuExpandedChanged(false)
                                     }
                                     action.onClick()
@@ -1717,9 +1904,113 @@ fun TopBar(
                             }
                         )
                     }
+                    if (inlineActions.none { it.id == "decoder" }) {
+                        DecoderModeDropdownMenu(
+                            expanded = decoderMenuExpanded,
+                            currentMode = playerState.decoderMode,
+                            isUsingLibVlc = playerState.isUsingLibVlc,
+                            onDismiss = {
+                                decoderMenuExpanded = false
+                                onSpeedMenuExpandedChanged(false)
+                            },
+                            onModeSelected = { selectedMode ->
+                                decoderMenuExpanded = false
+                                onSpeedMenuExpandedChanged(false)
+                                onSelectDecoderMode(selectedMode)
+                            },
+                            onSelectLibVlc = {
+                                decoderMenuExpanded = false
+                                onSpeedMenuExpandedChanged(false)
+                                onSelectLibVlc()
+                            }
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun DecoderModeDropdownMenu(
+    expanded: Boolean,
+    currentMode: VideoDecoderMode,
+    isUsingLibVlc: Boolean = false,
+    onDismiss: () -> Unit,
+    onModeSelected: (VideoDecoderMode) -> Unit,
+    onSelectLibVlc: () -> Unit = {}
+) {
+    val ctx = LocalContext.current
+    val vlcInstalled = VlcEngine.isInstalled(ctx)
+    val options = listOf(
+        Triple(VideoDecoderMode.AUTO, "Auto (HW first, SW fallback)", Icons.Rounded.AutoMode),
+        Triple(VideoDecoderMode.SOFTWARE, "Software (FFmpeg)", Icons.Rounded.Memory),
+        Triple(VideoDecoderMode.HARDWARE, "Hardware (MediaCodec)", Icons.Rounded.DeveloperBoard)
+    )
+    DropdownMenu(
+        expanded = expanded,
+        onDismissRequest = onDismiss
+    ) {
+        options.forEach { (mode, label, icon) ->
+            val isSelected = !isUsingLibVlc && currentMode == mode
+            DropdownMenuItem(
+                leadingIcon = {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        tint = if (isSelected) colorScheme.primary else colorScheme.onSurfaceVariant,
+                        modifier = Modifier.size(18.dp)
+                    )
+                },
+                text = {
+                    Text(
+                        text = label,
+                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Normal,
+                        color = if (isSelected) colorScheme.primary else colorScheme.onSurface
+                    )
+                },
+                trailingIcon = if (isSelected) {
+                    {
+                        Icon(
+                            imageVector = Icons.Default.Check,
+                            contentDescription = null,
+                            tint = colorScheme.primary,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    }
+                } else null,
+                onClick = { onModeSelected(mode) }
+            )
+        }
+        HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+        DropdownMenuItem(
+            leadingIcon = {
+                Icon(
+                    imageVector = Icons.Rounded.Memory,
+                    contentDescription = null,
+                    tint = if (isUsingLibVlc) colorScheme.primary else colorScheme.onSurfaceVariant,
+                    modifier = Modifier.size(18.dp)
+                )
+            },
+            text = {
+                Text(
+                    text = if (vlcInstalled) "LibVLC (SW)" else "LibVLC (On-Demand…)",
+                    fontWeight = if (isUsingLibVlc) FontWeight.Bold else FontWeight.Normal,
+                    color = if (isUsingLibVlc) colorScheme.primary else colorScheme.onSurface
+                )
+            },
+            trailingIcon = if (isUsingLibVlc) {
+                {
+                    Icon(
+                        imageVector = Icons.Default.Check,
+                        contentDescription = null,
+                        tint = colorScheme.primary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                }
+            } else null,
+            onClick = onSelectLibVlc
+        )
     }
 }
 
@@ -1891,7 +2182,10 @@ fun BottomControls(
                     )
                 )
             )
-            .windowInsetsPadding(WindowInsets.navigationBars)
+            .windowInsetsPadding(
+                WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                    .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
+            )
             .padding(horizontal = 16.dp, vertical = 8.dp)
     ) {
         var isDragging by remember { mutableStateOf(false) }
@@ -2087,8 +2381,13 @@ fun VideoSubtitleSheet(
     onSelectSubtitle: (SubtitleItem?) -> Unit,
     onBrowseExternalSubtitle: () -> Unit,
     onChangeTextSize: (Float) -> Unit,
+    onSelectAudioTrack: (MediaTrackOption) -> Unit,
+    onSelectEmbeddedSubtitle: (MediaTrackOption) -> Unit,
+    onChangeSubtitleDelay: (Long) -> Unit,
     onDismiss: () -> Unit
 ) {
+    val embeddedSelected = state.subtitlesEnabled && state.selectedSubtitleUri == null &&
+        state.embeddedSubtitleTracks.any { it.isSelected }
     val textSizes = listOf(
         "Small" to 16f,
         "Normal" to 20f,
@@ -2122,7 +2421,7 @@ fun VideoSubtitleSheet(
                     Spacer(modifier = Modifier.width(8.dp))
                     Column {
                         Text(
-                            text = "Subtitles & Captions",
+                            text = "Audio & Subtitles",
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.SemiBold
                         )
@@ -2181,6 +2480,65 @@ fun VideoSubtitleSheet(
                 }
             }
 
+            if (state.subtitlesEnabled && state.selectedSubtitleUri != null) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 6.dp)
+                ) {
+                    val delay = state.subtitleDelayMs
+                    Text(
+                        text = "Subtitle Timing: " + when {
+                            delay == 0L -> "in sync"
+                            delay > 0 -> "%.1f s later".format(delay / 1000f)
+                            else -> "%.1f s earlier".format(-delay / 1000f)
+                        },
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colorScheme.primary,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        listOf("−1 s" to -1000L, "−0.1 s" to -100L, "+0.1 s" to 100L, "+1 s" to 1000L).forEach { (label, step) ->
+                            FilterChip(
+                                selected = false,
+                                onClick = { onChangeSubtitleDelay(delay + step) },
+                                label = { Text(label, style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                        if (delay != 0L) {
+                            FilterChip(
+                                selected = true,
+                                onClick = { onChangeSubtitleDelay(0L) },
+                                label = { Text("Reset", style = MaterialTheme.typography.labelSmall) }
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (state.audioTracks.size > 1) {
+                Text(
+                    text = "Audio Track",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = colorScheme.primary,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 2.dp)
+                )
+                state.audioTracks.forEach { track ->
+                    TrackOptionRow(
+                        label = track.label,
+                        selected = track.isSelected,
+                        icon = Icons.Rounded.Audiotrack,
+                        onClick = { onSelectAudioTrack(track) }
+                    )
+                }
+                HorizontalDivider(color = colorScheme.onSurface.copy(alpha = 0.1f))
+            }
+
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2210,7 +2568,7 @@ fun VideoSubtitleSheet(
                     .padding(vertical = 4.dp)
             ) {
                 item {
-                    val isOff = !state.subtitlesEnabled || state.selectedSubtitleUri == null
+                    val isOff = !state.subtitlesEnabled || (state.selectedSubtitleUri == null && !embeddedSelected)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -2245,6 +2603,15 @@ fun VideoSubtitleSheet(
                             )
                         }
                     }
+                }
+
+                itemsIndexed(state.embeddedSubtitleTracks) { _, track ->
+                    TrackOptionRow(
+                        label = "Embedded: ${track.label}",
+                        selected = embeddedSelected && track.isSelected,
+                        icon = Icons.Rounded.ClosedCaption,
+                        onClick = { onSelectEmbeddedSubtitle(track) }
+                    )
                 }
 
                 itemsIndexed(state.availableSubtitles) { _, subItem ->
@@ -2295,6 +2662,48 @@ fun VideoSubtitleSheet(
                     }
                 }
             }
+        }
+    }
+}
+
+@Composable
+private fun TrackOptionRow(
+    label: String,
+    selected: Boolean,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .background(if (selected) colorScheme.primary.copy(alpha = 0.15f) else Color.Transparent)
+            .padding(horizontal = 16.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) colorScheme.primary else colorScheme.onSurfaceVariant,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.width(12.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) colorScheme.primary else colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
+        if (selected) {
+            Icon(
+                imageVector = Icons.Rounded.CheckCircle,
+                contentDescription = null,
+                tint = colorScheme.primary,
+                modifier = Modifier.size(18.dp)
+            )
         }
     }
 }

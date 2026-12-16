@@ -17,6 +17,8 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Image
+import android.content.res.Configuration
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -26,15 +28,25 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.statusBars
+import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.unit.Dp
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,9 +55,12 @@ import androidx.compose.material.icons.automirrored.filled.VolumeDown
 import androidx.compose.material.icons.automirrored.filled.VolumeUp
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Equalizer
+import androidx.compose.material.icons.filled.ContentCopy
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PlaylistPlay
@@ -91,6 +106,8 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import com.techflyers.compose.file.explorer.screen.viewer.audio.EqualizerBand
+import kotlin.math.roundToInt
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
@@ -127,6 +144,8 @@ import com.techflyers.compose.file.explorer.common.ui.Space
 import com.techflyers.compose.file.explorer.screen.viewer.audio.AudioPlayerInstance
 import com.techflyers.compose.file.explorer.screen.viewer.audio.model.AudioMetadata
 import com.techflyers.compose.file.explorer.screen.viewer.audio.model.AudioPlayerColorScheme
+import com.techflyers.compose.file.explorer.screen.viewer.media.vlc.LibVlcDownloadDialog
+import com.techflyers.compose.file.explorer.screen.viewer.media.vlc.VlcEngine
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
@@ -139,8 +158,11 @@ fun MusicPlayerScreen(
     onDelete: ((Uri) -> Boolean)? = null
 ) {
     val context = LocalContext.current
+    val configuration = LocalConfiguration.current
+    val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
     val playerState by audioPlayerInstance.playerState.collectAsState()
     val metadata by audioPlayerInstance.metadata.collectAsState()
+    val equalizerBands by audioPlayerInstance.equalizerBands.collectAsState()
     val isEqualizerVisible by audioPlayerInstance.isEqualizerVisible.collectAsState()
     val isVolumeVisible by audioPlayerInstance.isVolumeVisible.collectAsState()
     val isSleepTimerVisible by audioPlayerInstance.isSleepTimerVisible.collectAsState()
@@ -170,6 +192,41 @@ fun MusicPlayerScreen(
     // Dispose player when leaving
     DisposableEffect(Unit) {
         onDispose { audioPlayerInstance.onClose() }
+    }
+
+    if (playerState.showLibVlcDownloadDialog) {
+        LibVlcDownloadDialog(
+            hwErrorSummary = playerState.libVlcHwErrorReason,
+            onInstalledReady = { audioPlayerInstance.switchToLibVlc(context) },
+            onDismiss = { audioPlayerInstance.dismissLibVlcPrompt() }
+        )
+    }
+
+    val errTitle = playerState.playbackErrorTitle
+    if (errTitle != null && !playerState.showLibVlcDownloadDialog) {
+        val vlcAction = if (!playerState.isUsingLibVlc) {
+            if (VlcEngine.isInstalled(context)) "Play with LibVLC" else "Download LibVLC (SW Decoder)…"
+        } else null
+
+        AudioPlaybackErrorDialog(
+            title = errTitle,
+            details = playerState.playbackErrorDetails,
+            diagnosticLog = playerState.codecDiagnosticLog,
+            onCopyDiagnostics = { diag ->
+                diag.copyToClipboard()
+                showMsg("Copied diagnostic details to clipboard")
+            },
+            onRetry = { audioPlayerInstance.retryPlayback(context) },
+            onOpenWith = { openAudioWithExternalApp(context, currentTrackUri) },
+            onDismiss = { audioPlayerInstance.dismissPlaybackError() },
+            vlcActionLabel = vlcAction,
+            onVlcAction = {
+                audioPlayerInstance.promptOrSwitchToLibVlc(
+                    context = context,
+                    hwReason = playerState.libVlcHwErrorReason ?: playerState.playbackErrorDetails
+                )
+            }
+        )
     }
 
     // Playlist bottom sheet
@@ -283,12 +340,13 @@ fun MusicPlayerScreen(
             Column(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(16.dp),
+                    .windowInsetsPadding(
+                        WindowInsets.systemBars.union(WindowInsets.displayCutout)
+                            .only(WindowInsetsSides.Horizontal + WindowInsetsSides.Top + WindowInsetsSides.Bottom)
+                    )
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Status bar spacing
-                Spacer(modifier = Modifier.windowInsetsPadding(WindowInsets.statusBars))
-
                 // Top controls
                 TopControls(
                     onEqualizerClick = { audioPlayerInstance.toggleEqualizer() },
@@ -332,133 +390,154 @@ fun MusicPlayerScreen(
                     },
                     onMetadataClick = { showMetadataSheet = true },
                     onInfoClick = { showTrackInfoDialog = true },
-                    onOpenWithClick = {
-                        val openUri = if (currentTrackUri.scheme == "file") {
-                            val file = File(currentTrackUri.path ?: "")
-                            if (file.exists()) {
-                                try {
-                                    FileProvider.getUriForFile(
-                                        context,
-                                        "${context.packageName}.provider",
-                                        file
-                                    )
-                                } catch (e: Exception) {
-                                    currentTrackUri
-                                }
-                            } else currentTrackUri
+                    decoderLabel = "Decoder: ${playerState.activeDecoderLabel}",
+                    onDecoderToggleClick = {
+                        if (playerState.isUsingLibVlc) {
+                            audioPlayerInstance.switchToMedia3(context)
                         } else {
-                            currentTrackUri
+                            audioPlayerInstance.promptOrSwitchToLibVlc(context)
                         }
-                        val openIntent = Intent(Intent.ACTION_VIEW).apply {
-                            setDataAndType(openUri, "audio/*")
-                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        }
-                        context.startActivity(
-                            Intent.createChooser(
-                                openIntent,
-                                context.getString(com.techflyers.compose.file.explorer.R.string.open_with)
-                            )
-                        )
+                    },
+                    onOpenWithClick = {
+                        openAudioWithExternalApp(context, currentTrackUri)
                     }
                 )
 
-                Spacer(modifier = Modifier.height(32.dp))
-
-                // Album art with rotation animation
-                AlbumArt(
-                    isPlaying = playerState.isPlaying,
-                    metadata = metadata,
-                    audioPlayerColorScheme = customColorScheme
-                )
-
-                Spacer(modifier = Modifier.height(32.dp))
-
-                // Track counter (when playlist has multiple tracks)
-                if (playerState.totalTracks > 1) {
-                    Text(
-                        text = "${playerState.currentTrackIndex + 1} / ${playerState.totalTracks}",
-                        color = customColorScheme.tintColor.copy(alpha = 0.5f),
-                        fontSize = 12.sp,
-                        style = MaterialTheme.typography.labelSmall
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                }
-
-                // Song info
-                SongInfo(metadata = metadata, colorScheme = customColorScheme)
-
-                playerState.playbackErrorTitle?.let { errTitle ->
-                    Spacer(modifier = Modifier.height(12.dp))
-                    Card(
-                        colors = CardDefaults.cardColors(
-                            containerColor = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.9f)
-                        ),
-                        shape = RoundedCornerShape(12.dp),
-                        modifier = Modifier.fillMaxWidth()
+                if (isLandscape) {
+                    // Landscape two-pane layout
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(top = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
+                        // Left pane: Album art with rotation animation & track counter
                         Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxHeight(),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
                         ) {
-                            Text(
-                                text = errTitle,
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = MaterialTheme.colorScheme.onErrorContainer
+                            AlbumArt(
+                                isPlaying = playerState.isPlaying,
+                                metadata = metadata,
+                                audioPlayerColorScheme = customColorScheme,
+                                artSize = 175.dp
                             )
-                            playerState.playbackErrorDetails?.let { details ->
+                            if (playerState.totalTracks > 1) {
+                                Spacer(modifier = Modifier.height(8.dp))
                                 Text(
-                                    text = details,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onErrorContainer
-                                )
-                            }
-                            playerState.codecDiagnosticLog?.takeIf { it.isNotBlank() }?.let { diag ->
-                                Text(
-                                    text = diag,
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
-                                    color = MaterialTheme.colorScheme.onErrorContainer.copy(alpha = 0.85f)
+                                    text = "${playerState.currentTrackIndex + 1} / ${playerState.totalTracks}",
+                                    color = customColorScheme.tintColor.copy(alpha = 0.5f),
+                                    fontSize = 12.sp,
+                                    style = MaterialTheme.typography.labelSmall
                                 )
                             }
                         }
+
+                        // Right pane: Track metadata, seekbar, controls (scrollable if needed)
+                        Column(
+                            modifier = Modifier
+                                .weight(1.3f)
+                                .fillMaxHeight()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.Center
+                        ) {
+                            SongInfo(metadata = metadata, colorScheme = customColorScheme)
+
+                            Spacer(modifier = Modifier.height(12.dp))
+
+                            ProgressBar(
+                                currentPosition = playerState.currentPosition,
+                                duration = playerState.duration,
+                                onSeek = { audioPlayerInstance.seekTo(it) },
+                                colorScheme = customColorScheme
+                            )
+
+                            Spacer(modifier = Modifier.height(16.dp))
+
+                            MainControls(
+                                isPlaying = playerState.isPlaying,
+                                isLoading = playerState.isLoading,
+                                hasPrevious = playerState.currentTrackIndex > 0 || playerState.totalTracks > 1,
+                                hasNext = playerState.currentTrackIndex < playerState.totalTracks - 1 || playerState.totalTracks > 1,
+                                onPlayPause = { audioPlayerInstance.playPause() },
+                                onSkipNext = { audioPlayerInstance.skipNext() },
+                                onSkipPrevious = { audioPlayerInstance.skipPrevious() },
+                                colorScheme = customColorScheme
+                            )
+
+                            Spacer(modifier = Modifier.height(10.dp))
+
+                            AdditionalControls(
+                                playbackSpeed = playerState.playbackSpeed,
+                                repeatMode = playerState.repeatMode,
+                                onSpeedChange = { audioPlayerInstance.setPlaybackSpeed(it) },
+                                onRepeatToggle = { audioPlayerInstance.toggleRepeatMode() },
+                                colorScheme = customColorScheme
+                            )
+                        }
                     }
+                } else {
+                    // Portrait Layout
+                    Spacer(modifier = Modifier.height(32.dp))
+
+                    AlbumArt(
+                        isPlaying = playerState.isPlaying,
+                        metadata = metadata,
+                        audioPlayerColorScheme = customColorScheme,
+                        artSize = 280.dp
+                    )
+
+                    Spacer(modifier = Modifier.height(32.dp))
+
+                    if (playerState.totalTracks > 1) {
+                        Text(
+                            text = "${playerState.currentTrackIndex + 1} / ${playerState.totalTracks}",
+                            color = customColorScheme.tintColor.copy(alpha = 0.5f),
+                            fontSize = 12.sp,
+                            style = MaterialTheme.typography.labelSmall
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
+
+                    SongInfo(metadata = metadata, colorScheme = customColorScheme)
+
+                    Spacer(modifier = Modifier.height(24.dp))
+
+                    ProgressBar(
+                        currentPosition = playerState.currentPosition,
+                        duration = playerState.duration,
+                        onSeek = { audioPlayerInstance.seekTo(it) },
+                        colorScheme = customColorScheme
+                    )
+
+                    Spacer(modifier = Modifier.height(32.dp))
+
+                    MainControls(
+                        isPlaying = playerState.isPlaying,
+                        isLoading = playerState.isLoading,
+                        hasPrevious = playerState.currentTrackIndex > 0 || playerState.totalTracks > 1,
+                        hasNext = playerState.currentTrackIndex < playerState.totalTracks - 1 || playerState.totalTracks > 1,
+                        onPlayPause = { audioPlayerInstance.playPause() },
+                        onSkipNext = { audioPlayerInstance.skipNext() },
+                        onSkipPrevious = { audioPlayerInstance.skipPrevious() },
+                        colorScheme = customColorScheme
+                    )
+
+                    Spacer(modifier = Modifier.height(24.dp))
+
+                    AdditionalControls(
+                        playbackSpeed = playerState.playbackSpeed,
+                        repeatMode = playerState.repeatMode,
+                        onSpeedChange = { audioPlayerInstance.setPlaybackSpeed(it) },
+                        onRepeatToggle = { audioPlayerInstance.toggleRepeatMode() },
+                        colorScheme = customColorScheme
+                    )
                 }
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                // Progress bar
-                ProgressBar(
-                    currentPosition = playerState.currentPosition,
-                    duration = playerState.duration,
-                    onSeek = { audioPlayerInstance.seekTo(it) },
-                    colorScheme = customColorScheme
-                )
-
-                Spacer(modifier = Modifier.height(32.dp))
-
-                // Main controls
-                MainControls(
-                    isPlaying = playerState.isPlaying,
-                    isLoading = playerState.isLoading,
-                    hasPrevious = playerState.currentTrackIndex > 0 || playerState.totalTracks > 1,
-                    hasNext = playerState.currentTrackIndex < playerState.totalTracks - 1 || playerState.totalTracks > 1,
-                    onPlayPause = { audioPlayerInstance.playPause() },
-                    onSkipNext = { audioPlayerInstance.skipNext() },
-                    onSkipPrevious = { audioPlayerInstance.skipPrevious() },
-                    colorScheme = customColorScheme
-                )
-
-                Spacer(modifier = Modifier.height(24.dp))
-
-                // Additional controls
-                AdditionalControls(
-                    playbackSpeed = playerState.playbackSpeed,
-                    repeatMode = playerState.repeatMode,
-                    onSpeedChange = { audioPlayerInstance.setPlaybackSpeed(it) },
-                    onRepeatToggle = { audioPlayerInstance.toggleRepeatMode() },
-                    colorScheme = customColorScheme
-                )
             }
 
             // Volume overlay
@@ -482,6 +561,9 @@ fun MusicPlayerScreen(
                 exit = slideOutVertically { -it } + fadeOut()
             ) {
                 EqualizerView(
+                    bands = equalizerBands,
+                    onBandChange = { index, level -> audioPlayerInstance.setEqualizerBand(index, level) },
+                    onReset = { audioPlayerInstance.resetEqualizer() },
                     onDismiss = { audioPlayerInstance.toggleEqualizer() },
                     onOpenSystemEqualizer = { audioPlayerInstance.openSystemEqualizer(context) },
                     colorScheme = customColorScheme
@@ -537,6 +619,8 @@ fun TopControls(
     onDeleteClick: (() -> Unit)? = null,
     onMetadataClick: (() -> Unit)? = null,
     onInfoClick: (() -> Unit)? = null,
+    decoderLabel: String? = null,
+    onDecoderToggleClick: (() -> Unit)? = null,
     onOpenWithClick: (() -> Unit)? = null,
 ) {
     var overflowMenuExpanded by remember { mutableStateOf(false) }
@@ -639,6 +723,17 @@ fun TopControls(
                     id = "info",
                     label = stringResource(R.string.track_info),
                     icon = Icons.Rounded.Info,
+                    tint = audioPlayerColorScheme.tintColor,
+                    onClick = onClick
+                )
+            )
+        }
+        onDecoderToggleClick?.let { onClick ->
+            add(
+                AudioTopBarAction(
+                    id = "decoder",
+                    label = decoderLabel ?: "Switch Decoder",
+                    icon = Icons.Rounded.Memory,
                     tint = audioPlayerColorScheme.tintColor,
                     onClick = onClick
                 )
@@ -950,12 +1045,15 @@ fun AudioTrackInfoDialog(
 fun AlbumArt(
     isPlaying: Boolean,
     metadata: AudioMetadata,
-    audioPlayerColorScheme: AudioPlayerColorScheme
+    audioPlayerColorScheme: AudioPlayerColorScheme,
+    artSize: Dp = 280.dp
 ) {
+    val innerSize = (artSize.value - 20).dp
+    val iconSize = (artSize.value * 0.43f).dp
     RotatingContainer(isRotating = isPlaying) {
         Box(
             modifier = Modifier
-                .size(280.dp)
+                .size(artSize)
                 .clip(CircleShape)
                 .background(
                     Brush.radialGradient(
@@ -972,7 +1070,7 @@ fun AlbumArt(
                     bitmap = metadata.albumArt.asImageBitmap(),
                     contentDescription = null,
                     modifier = Modifier
-                        .size(260.dp)
+                        .size(innerSize)
                         .clip(CircleShape),
                     contentScale = ContentScale.Crop
                 )
@@ -980,7 +1078,7 @@ fun AlbumArt(
                 Icon(
                     Icons.Default.MusicNote,
                     contentDescription = null,
-                    modifier = Modifier.size(120.dp),
+                    modifier = Modifier.size(iconSize),
                     tint = MaterialTheme.colorScheme.primary.copy(alpha = 0.7f)
                 )
             }
@@ -1369,12 +1467,13 @@ fun VolumeView(
 
 @Composable
 fun EqualizerView(
+    bands: List<EqualizerBand>,
+    onBandChange: (index: Int, levelMb: Int) -> Unit,
+    onReset: () -> Unit,
     onDismiss: () -> Unit,
     onOpenSystemEqualizer: () -> Unit,
     colorScheme: AudioPlayerColorScheme
 ) {
-    val frequencies = listOf("60Hz", "230Hz", "910Hz", "4kHz", "14kHz")
-    val gains = remember { mutableStateListOf(0f, 0f, 0f, 0f, 0f) }
 
     Card(
         modifier = Modifier
@@ -1423,27 +1522,30 @@ fun EqualizerView(
 
             Spacer(modifier = Modifier.height(16.dp))
 
+            if (bands.isEmpty()) {
+                Text(
+                    text = "The equalizer becomes available once playback starts. Some outputs don't support it; use the device equalizer instead.",
+                    color = colorScheme.tintColor.copy(alpha = 0.7f),
+                    style = MaterialTheme.typography.bodySmall
+                )
+            }
             Column(
                 modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                frequencies.forEachIndexed { index, frequency ->
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                bands.forEachIndexed { index, band ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            text = "+15",
-                            color = MaterialTheme.colorScheme.onSurface.copy(alpha = 0.6f),
-                            fontSize = 10.sp,
-                            style = MaterialTheme.typography.labelSmall
+                            text = if (band.centerHz >= 1000) "%.1f kHz".format(band.centerHz / 1000f).replace(".0 ", " ") else "${band.centerHz} Hz",
+                            color = colorScheme.tintColor,
+                            fontSize = 12.sp,
+                            style = MaterialTheme.typography.bodySmall,
+                            modifier = Modifier.width(60.dp)
                         )
-
-                        Space(8.dp)
-
                         Slider(
-                            value = gains[index],
-                            onValueChange = { gains[index] = it },
-                            valueRange = -15f..15f,
+                            value = band.levelMb.toFloat(),
+                            onValueChange = { onBandChange(index, it.roundToInt()) },
+                            valueRange = band.minMb.toFloat()..band.maxMb.toFloat(),
                             modifier = Modifier.weight(1f),
                             colors = SliderDefaults.colors(
                                 thumbColor = colorScheme.tintColor,
@@ -1451,23 +1553,12 @@ fun EqualizerView(
                                 inactiveTrackColor = colorScheme.tintColor.copy(alpha = 0.3f)
                             )
                         )
-
-                        Space(8.dp)
-
                         Text(
-                            text = "-15",
-                            color = colorScheme.tintColor.copy(alpha = 0.6f),
-                            fontSize = 10.sp,
-                            style = MaterialTheme.typography.labelSmall
-                        )
-
-                        Space(8.dp)
-
-                        Text(
-                            text = frequency,
-                            color = colorScheme.tintColor,
-                            fontSize = 12.sp,
-                            style = MaterialTheme.typography.bodySmall
+                            text = "%+.1f dB".format(band.levelMb / 100f),
+                            color = colorScheme.tintColor.copy(alpha = 0.8f),
+                            fontSize = 11.sp,
+                            style = MaterialTheme.typography.labelSmall,
+                            modifier = Modifier.width(56.dp).padding(start = 8.dp)
                         )
                     }
                 }
@@ -1513,11 +1604,7 @@ fun EqualizerView(
                 horizontalArrangement = Arrangement.SpaceEvenly
             ) {
                 Button(
-                    onClick = {
-                        for (i in gains.indices) {
-                            gains[i] = 0f
-                        }
-                    },
+                    onClick = onReset,
                     colors = ButtonDefaults.buttonColors(
                         containerColor = colorScheme.primary
                     )
@@ -1833,4 +1920,154 @@ fun PlaylistSheet(
             }
         }
     }
+}
+
+
+private fun openAudioWithExternalApp(context: android.content.Context, trackUri: Uri) {
+    val openUri = if (trackUri.scheme == "file") {
+        val file = File(trackUri.path ?: "")
+        if (file.exists()) {
+            try {
+                FileProvider.getUriForFile(
+                    context,
+                    "${context.packageName}.provider",
+                    file
+                )
+            } catch (_: Exception) {
+                trackUri
+            }
+        } else {
+            trackUri
+        }
+    } else {
+        trackUri
+    }
+    val openIntent = Intent(Intent.ACTION_VIEW).apply {
+        setDataAndType(openUri, "audio/*")
+        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+    }
+    context.startActivity(
+        Intent.createChooser(
+            openIntent,
+            context.getString(R.string.open_with)
+        )
+    )
+}
+
+@Composable
+private fun AudioPlaybackErrorDialog(
+    title: String,
+    details: String?,
+    diagnosticLog: String?,
+    onCopyDiagnostics: (String) -> Unit,
+    onRetry: () -> Unit,
+    onOpenWith: () -> Unit,
+    onDismiss: () -> Unit,
+    vlcActionLabel: String? = null,
+    onVlcAction: (() -> Unit)? = null
+) {
+    val scrollState = rememberScrollState()
+    val fullDiagnostics = buildString {
+        appendLine(title)
+        if (!details.isNullOrBlank()) appendLine(details)
+        if (!diagnosticLog.isNullOrBlank()) appendLine(diagnosticLog)
+    }.trim()
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = {
+            Icon(
+                imageVector = Icons.Filled.ErrorOutline,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.error,
+                modifier = Modifier.size(30.dp)
+            )
+        },
+        title = {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.SemiBold
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                if (!details.isNullOrBlank()) {
+                    Text(
+                        text = details,
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                if (!diagnosticLog.isNullOrBlank()) {
+                    Surface(
+                        color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                        shape = RoundedCornerShape(10.dp),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Column(modifier = Modifier.padding(10.dp)) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "Diagnostics",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                                TextButton(onClick = { onCopyDiagnostics(fullDiagnostics) }) {
+                                    Icon(
+                                        imageVector = Icons.Filled.ContentCopy,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(stringResource(R.string.copy))
+                                }
+                            }
+                            Text(
+                                text = diagnosticLog,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(max = 160.dp)
+                                    .verticalScroll(scrollState)
+                            )
+                        }
+                    }
+                }
+
+                if (vlcActionLabel != null && onVlcAction != null) {
+                    Button(
+                        onClick = onVlcAction,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(vlcActionLabel)
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                TextButton(onClick = onOpenWith) {
+                    Text(stringResource(R.string.open_with))
+                }
+                Button(onClick = onRetry) {
+                    Text("Retry")
+                }
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.close))
+            }
+        }
+    )
 }

@@ -30,6 +30,7 @@ import com.techflyers.compose.file.explorer.screen.preferences.constant.DragDrop
 import com.techflyers.compose.file.explorer.screen.preferences.constant.FileItemSize
 import com.techflyers.compose.file.explorer.screen.preferences.constant.TerminalAppPreference
 import com.techflyers.compose.file.explorer.screen.preferences.constant.ThemePreference
+import com.techflyers.compose.file.explorer.screen.preferences.constant.VideoDecoderMode
 import com.techflyers.compose.file.explorer.screen.preferences.misc.prefDataStore
 import com.techflyers.compose.file.explorer.screen.preferences.misc.prefMutableState
 import kotlinx.coroutines.flow.first
@@ -46,8 +47,10 @@ class PreferencesManager {
         getPreferencesKey = { booleanPreferencesKey(it) }
     )
 
-    var hasCompletedBatteryOptimizationPrompt by prefMutableState(
-        keyName = "hasCompletedBatteryOptimizationPrompt",
+    // Only an explicit "Don't remind again". New key on purpose: the old one was also set when the app
+    // was merely exempt at the time, which hid the reminder after an update reset the exemption (#130).
+    var batteryOptimizationReminderDeclined by prefMutableState(
+        keyName = "batteryOptimizationReminderDeclined",
         defaultValue = false,
         getPreferencesKey = { booleanPreferencesKey(it) }
     )
@@ -57,6 +60,25 @@ class PreferencesManager {
         keyName = "theme",
         defaultValue = ThemePreference.DARK.ordinal,
         getPreferencesKey = { intPreferencesKey(it) }
+    )
+
+    /** Wallpaper colors on Android 12+; off uses the Prism palette. */
+    var dynamicColor by prefMutableState(
+        keyName = "dynamicColor",
+        defaultValue = true,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
+    var useCustomLauncherName by prefMutableState(
+        keyName = "useCustomLauncherName",
+        defaultValue = false,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
+    var customLauncherAliasId by prefMutableState(
+        keyName = "customLauncherAliasId",
+        defaultValue = "files",
+        getPreferencesKey = { stringPreferencesKey(it) }
     )
 
     var showBottomBarLabels by prefMutableState(
@@ -93,6 +115,24 @@ class PreferencesManager {
         keyName = "topToolbarOverflowConfig",
         defaultValue = "",
         getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
+    var emptyAreaMenuOrder by prefMutableState(
+        keyName = "emptyAreaMenuOrder",
+        defaultValue = "",
+        getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
+    var emptyAreaMenuHidden by prefMutableState(
+        keyName = "emptyAreaMenuHidden",
+        defaultValue = "",
+        getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
+    var pinnedFilesInTabs by prefMutableState(
+        keyName = "pinnedFilesInTabs",
+        defaultValue = emptySet<String>(),
+        getPreferencesKey = { stringSetPreferencesKey(it) }
     )
 
     var showToolbarSubtitle by prefMutableState(
@@ -135,6 +175,18 @@ class PreferencesManager {
         keyName = "searchExternalStorageFromHome",
         defaultValue = false,
         getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
+    var searchAtBottom by prefMutableState(
+        keyName = "searchAtBottom",
+        defaultValue = false,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
+    var searchScope by prefMutableState(
+        keyName = "searchScope",
+        defaultValue = "CURRENT_AND_SUBDIRS",
+        getPreferencesKey = { stringPreferencesKey(it) }
     )
 
     var disableTabBar by prefMutableState(
@@ -339,6 +391,31 @@ class PreferencesManager {
         getPreferencesKey = { booleanPreferencesKey(it) }
     )
 
+    /** 0 = Left-adjacent tab, 1 = Most recently used tab, 2 = Return to Home tab (#131). */
+    var tabCloseTarget by prefMutableState(
+        keyName = "tabCloseTarget",
+        defaultValue = 0,
+        getPreferencesKey = { intPreferencesKey(it) }
+    )
+
+    var alwaysShowDrawerTabDragHandles by prefMutableState(
+        keyName = "alwaysShowDrawerTabDragHandles",
+        defaultValue = false,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
+    var showFolderSizeInList by prefMutableState(
+        keyName = "showFolderSizeInList",
+        defaultValue = false,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
+    var autoOpenSystemFilesForRestrictedFolders by prefMutableState(
+        keyName = "autoOpenSystemFilesForRestrictedFolders",
+        defaultValue = false,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
     var closeTabOnBackPress by prefMutableState(
         keyName = "closeTabOnBackPress",
         defaultValue = true,
@@ -375,17 +452,106 @@ class PreferencesManager {
         getPreferencesKey = { booleanPreferencesKey(it) }
     )
 
+    var videoDecoderMode by prefMutableState(
+        keyName = "videoDecoderMode",
+        defaultValue = VideoDecoderMode.AUTO.ordinal,
+        getPreferencesKey = { intPreferencesKey(it) }
+    )
+
+    // 0 = Ask on HW error, 1 = Auto-use LibVLC when installed, 2 = Manual only
+    var libVlcFallbackPolicy by prefMutableState(
+        keyName = "libVlcFallbackPolicy",
+        defaultValue = 0,
+        getPreferencesKey = { intPreferencesKey(it) }
+    )
+
     var startupTabs by prefMutableState(
         keyName = "startupTabs",
         defaultValue = StartupTabs.default().toJson(),
         getPreferencesKey = { stringPreferencesKey(it) }
     )
 
-    var bookmarks by prefMutableState(
+    private var legacyBookmarks by prefMutableState(
         keyName = "bookmarks",
         defaultValue = emptySet(),
         getPreferencesKey = { stringSetPreferencesKey(it) }
     )
+
+    private var bookmarksOrderJson by prefMutableState(
+        keyName = "bookmarksOrderJson",
+        defaultValue = "",
+        getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
+    var bookmarks: List<String>
+        get() = fromJson<List<String>>(bookmarksOrderJson) ?: legacyBookmarks.toList()
+        set(value) {
+            val deduped = value.distinct()
+            bookmarksOrderJson = deduped.toJson()
+            legacyBookmarks = deduped.toSet()
+        }
+
+    fun moveBookmark(fromIndex: Int, toIndex: Int) {
+        val list = bookmarks.toMutableList()
+        if (fromIndex !in list.indices || toIndex !in list.indices || fromIndex == toIndex) return
+        val item = list.removeAt(fromIndex)
+        list.add(toIndex, item)
+        bookmarks = list
+    }
+
+    fun replaceBookmarkPath(oldPath: String, newPath: String) {
+        val list = bookmarks.toMutableList()
+        val idx = list.indexOf(oldPath)
+        if (idx >= 0) {
+            list[idx] = newPath
+            bookmarks = list
+        } else {
+            bookmarks = list + newPath
+        }
+        val existingTitle = getBookmarkTitle(oldPath)
+        if (oldPath in bookmarkTitles) {
+            val titles = bookmarkTitles.toMutableMap()
+            titles.remove(oldPath)
+            if (existingTitle != null) {
+                titles[newPath] = existingTitle
+            }
+            bookmarkTitles = titles
+        }
+    }
+
+    private var bookmarkTitlesJson by prefMutableState(
+        keyName = "bookmarkTitlesJson",
+        defaultValue = "",
+        getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
+    var bookmarkTitles: Map<String, String>
+        get() = fromJson<Map<String, String>>(bookmarkTitlesJson) ?: emptyMap()
+        set(value) {
+            bookmarkTitlesJson = value.toJson()
+        }
+
+    fun getBookmarkTitle(path: String): String? = bookmarkTitles[path]?.takeIf { it.isNotBlank() }
+
+    fun setBookmarkTitle(path: String, title: String) {
+        val trimmed = title.trim()
+        val current = bookmarkTitles.toMutableMap()
+        if (trimmed.isEmpty()) {
+            current.remove(path)
+        } else {
+            current[path] = trimmed
+        }
+        bookmarkTitles = current
+    }
+
+    fun removeBookmark(path: String) {
+        bookmarks = bookmarks.filter { it != path }
+        if (path in bookmarkTitles) {
+            val current = bookmarkTitles.toMutableMap()
+            current.remove(path)
+            bookmarkTitles = current
+        }
+    }
 
     // Stores the IDs of sidebar drawer sections that have been collapsed by the user.
     var drawerCollapsedSections by prefMutableState(
@@ -495,6 +661,38 @@ class PreferencesManager {
             pinnedFileNamesJson = value.toJson()
         }
 
+    // Pinned home tiles: path -> icon key (see TileIcons) and path -> ARGB color int as a string.
+    private var pinnedFileIconsJson by prefMutableState(
+        keyName = "pinnedFileIconsJson",
+        defaultValue = "",
+        getPreferencesKey = { stringPreferencesKey(it) }
+    )
+    var pinnedFileIcons: Map<String, String>
+        get() = fromJson<Map<String, String>>(pinnedFileIconsJson) ?: emptyMap()
+        set(value) {
+            pinnedFileIconsJson = value.toJson()
+        }
+
+    private var pinnedFileColorsJson by prefMutableState(
+        keyName = "pinnedFileColorsJson",
+        defaultValue = "",
+        getPreferencesKey = { stringPreferencesKey(it) }
+    )
+    var pinnedFileColors: Map<String, String>
+        get() = fromJson<Map<String, String>>(pinnedFileColorsJson) ?: emptyMap()
+        set(value) {
+            pinnedFileColorsJson = value.toJson()
+        }
+
+    /** Unpins from the home tab and drops each item's custom name, icon and color. */
+    fun unpinFiles(paths: Collection<String>) {
+        val set = paths.toSet()
+        pinnedFiles = pinnedFiles - set
+        pinnedFileNames = pinnedFileNames - set
+        pinnedFileIcons = pinnedFileIcons - set
+        pinnedFileColors = pinnedFileColors - set
+    }
+
     var hideRootStorage by prefMutableState(
         keyName = "hideRootStorage",
         defaultValue = false,
@@ -602,6 +800,13 @@ class PreferencesManager {
         getPreferencesKey = { booleanPreferencesKey(it) }
     )
 
+    /** Deletes are always permanent and the recycle bin is hidden (the folder and its items stay). */
+    var disableRecycleBin by prefMutableState(
+        keyName = "disableRecycleBin",
+        defaultValue = false,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
     var autoEmptyRecycleBin by prefMutableState(
         keyName = "autoEmptyRecycleBin",
         defaultValue = false,
@@ -666,6 +871,12 @@ class PreferencesManager {
         keyName = "recentOpenWithApps",
         defaultValue = RecentOpenWithApps().toJson(),
         getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
+    var disableKeyForOfflineWebSharing by prefMutableState(
+        keyName = "disableKeyForOfflineWebSharing",
+        defaultValue = true,
+        getPreferencesKey = { booleanPreferencesKey(it) }
     )
 
     /**
@@ -753,6 +964,13 @@ class PreferencesManager {
         getPreferencesKey = { booleanPreferencesKey(it) }
     )
 
+    // Opening a file resets readOnly to this value (#133).
+    var openReadOnlyByDefault by prefMutableState(
+        keyName = "openReadOnlyByDefault",
+        defaultValue = false,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
     var wordWrap by prefMutableState(
         keyName = "wordWrap",
         defaultValue = false,
@@ -786,6 +1004,18 @@ class PreferencesManager {
     var textEditorTheme by prefMutableState(
         keyName = "textEditorTheme",
         defaultValue = "auto",
+        getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
+    var autoDetectCodeLanguage by prefMutableState(
+        keyName = "autoDetectCodeLanguage",
+        defaultValue = true,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
+    var indentSize by prefMutableState(
+        keyName = "indentSize",
+        defaultValue = "2",
         getPreferencesKey = { stringPreferencesKey(it) }
     )
 
@@ -945,6 +1175,20 @@ class PreferencesManager {
         } catch (_: Exception) {}
     }
 
+    fun setGlobalFilenameMaxLines(newMaxLines: Int) {
+        filenameMaxLines = newMaxLines
+        val current = getDefaultViewConfigPrefs()
+        setDefaultViewConfigPrefs(current.copy(filenameMaxLines = newMaxLines))
+        try {
+            globalClass.mainActivityManager.state.value.tabs.forEach { tab ->
+                if (tab is com.techflyers.compose.file.explorer.screen.main.tab.files.FilesTab) {
+                    val folderConfig = getViewConfigPrefsFor(tab.activeFolder)
+                    tab.viewConfig = folderConfig.copy(filenameMaxLines = newMaxLines)
+                }
+            }
+        } catch (_: Exception) {}
+    }
+
     fun reloadFromDataStore() {
         folderSortingPrefsCache.clear()
         folderViewConfigPrefsCache.clear()
@@ -1088,6 +1332,18 @@ class PreferencesManager {
 
     var filterConfigVersion by mutableStateOf(0)
 
+    var timeFilterMigrated by prefMutableState(
+        keyName = "timeFilterMigrated",
+        defaultValue = false,
+        getPreferencesKey = { booleanPreferencesKey(it) }
+    )
+
+    var customTimeRangesHoursJson by prefMutableState(
+        keyName = "customTimeRangesHoursJson",
+        defaultValue = "",
+        getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
     //---------- Folder Security & Encryption -------------//
     var encryptLockedFolders by prefMutableState(
         keyName = "encryptLockedFolders",
@@ -1129,8 +1385,14 @@ class PreferencesManager {
 
     var comparisonTableColumnsJson by prefMutableState(
         keyName = "comparisonTableColumnsJson",
-        defaultValue = "[\"filename\",\"result\",\"left_date\",\"right_date\",\"left_size\",\"right_size\",\"extension\"]",
+        defaultValue = "[\"filename\",\"result\"]",
         getPreferencesKey = { stringPreferencesKey(it) }
+    )
+
+    var autoStartComparison by prefMutableState(
+        keyName = "autoStartComparison",
+        defaultValue = true,
+        getPreferencesKey = { booleanPreferencesKey(it) }
     )
 
     class SingleChoiceDialog {

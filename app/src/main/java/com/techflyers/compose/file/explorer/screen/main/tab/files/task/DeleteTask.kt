@@ -8,6 +8,7 @@ import com.techflyers.compose.file.explorer.common.toFormattedDate
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ContentHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.LocalFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.RemoteFileHolder
+import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.UsbFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.holder.ZipFileHolder
 import com.techflyers.compose.file.explorer.screen.main.tab.files.misc.FileMimeType.apkFileType
 import com.techflyers.compose.file.explorer.screen.main.tab.files.shizuku.ShizukuFileHolder
@@ -140,6 +141,7 @@ class DeleteTask(
             is ShizukuFileHolder -> handleShizukuFileDeletion()
             is ZipFileHolder -> handleZipFileDeletion()
             is RemoteFileHolder -> handleRemoteFileDeletion()
+            is UsbFileHolder -> handleUsbFileDeletion()
             else -> {
                 markAsFailed(globalClass.getString(R.string.unsupported_source_type))
                 return
@@ -211,7 +213,16 @@ class DeleteTask(
 
                 try {
                     val localFile = itemToDelete.source as LocalFileHolder
-                    var deleted = localFile.file.deleteRecursively()
+                    var deleted = false
+                    if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(localFile.file)) {
+                        deleted = localFile.file.deleteRecursively()
+                    }
+                    if (!deleted && com.techflyers.compose.file.explorer.saf.SafStorageManager.isOnRemovableVolume(localFile.file)) {
+                        deleted = com.techflyers.compose.file.explorer.saf.SafStorageManager.delete(
+                            file = localFile.file,
+                            promptIfNeeded = true
+                        )
+                    }
                     if (!deleted && ShizukuManager.isPrivileged) {
                         deleted = ShizukuManager.delete(localFile.uniquePath)
                     }
@@ -345,7 +356,12 @@ class DeleteTask(
             }
 
             // Create temp file for safe operations
-            tempFile = File(sourceZipFile.parent, "${sourceZipFile.nameWithoutExtension}_temp.zip")
+            val useSafForZip = com.techflyers.compose.file.explorer.saf.SafStorageManager.requiresSafForWrite(sourceZipFile)
+            tempFile = if (useSafForZip) {
+                File(globalClass.cleanOnExitDir.file, "${sourceZipFile.nameWithoutExtension}_temp_${System.currentTimeMillis()}.zip")
+            } else {
+                File(sourceZipFile.parent, "${sourceZipFile.nameWithoutExtension}_temp.zip")
+            }
 
             // Create a set of paths to delete
             val pathsToDelete = mutableSetOf<String>()
@@ -446,15 +462,29 @@ class DeleteTask(
             }
 
             // Replace the original file with the modified one
-            if (!sourceZipFile.delete()) {
-                throw Exception(globalClass.getString(R.string.failed_to_delete_original_zip_file))
-            }
+            if (useSafForZip) {
+                if (!com.techflyers.compose.file.explorer.saf.SafStorageManager.copyFromLocal(
+                        source = tempFile,
+                        destination = sourceZipFile,
+                        overwrite = true,
+                        promptIfNeeded = true
+                    )
+                ) {
+                    throw Exception(globalClass.getString(R.string.failed_to_replace_original_zip_file))
+                }
+                tempFile.delete()
+                tempFile = null
+            } else {
+                if (!sourceZipFile.delete()) {
+                    throw Exception(globalClass.getString(R.string.failed_to_delete_original_zip_file))
+                }
 
-            if (!tempFile.renameTo(sourceZipFile)) {
-                throw Exception(globalClass.getString(R.string.failed_to_replace_original_zip_file))
-            }
+                if (!tempFile.renameTo(sourceZipFile)) {
+                    throw Exception(globalClass.getString(R.string.failed_to_replace_original_zip_file))
+                }
 
-            tempFile = null // Successfully renamed, don't delete in finally
+                tempFile = null // Successfully renamed, don't delete in finally
+            }
 
             // Mark any remaining pending items as successful (for virtual folders)
             pendingContent.filter { it.status == TaskContentStatus.PENDING }.forEach { item ->
@@ -499,6 +529,48 @@ class DeleteTask(
                 try {
                     val remote = itemToDelete.source as RemoteFileHolder
                     remote.client.deleteRecursive(remote.remotePath, remote.isFolder)
+                    itemToDelete.status = TaskContentStatus.SUCCESS
+                } catch (e: Exception) {
+                    logger.logError(e)
+                    markAsFailed(
+                        globalClass.resources.getString(
+                            R.string.task_summary_failed,
+                            e.message ?: emptyString
+                        )
+                    )
+                    return
+                }
+            }
+        }
+    }
+
+    private fun handleUsbFileDeletion() {
+        pendingContent.forEachIndexed { index, itemToDelete ->
+            if (aborted) {
+                markAsAborted()
+                return
+            }
+
+            if (itemToDelete.status == TaskContentStatus.PENDING) {
+                val progressPercent = (index.toFloat() / pendingContent.size).coerceIn(0f, 0.99f)
+                val pct = (progressPercent * 100).toInt()
+
+                progressMonitor.apply {
+                    contentName = itemToDelete.source.displayName
+                    remainingContent = pendingContent.size - (index + 1)
+                    progress = progressPercent
+                    processName = "${globalClass.getString(R.string.deleting)} ($pct%)"
+                }
+
+                try {
+                    val usb = itemToDelete.source as UsbFileHolder
+                    if (!usb.volume.deleteRecursive(usb.usbPath)) {
+                        throw Exception(
+                            if (usb.volume.isReadOnly) "USB volume is mounted read-only"
+                            else "Failed to delete '${usb.displayName}' from USB drive"
+                        )
+                    }
+                    usb.volume.sync()
                     itemToDelete.status = TaskContentStatus.SUCCESS
                 } catch (e: Exception) {
                     logger.logError(e)
