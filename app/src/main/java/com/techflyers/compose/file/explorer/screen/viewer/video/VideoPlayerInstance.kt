@@ -2029,7 +2029,8 @@ class VideoPlayerInstance(
         vlcPlayer = null
         vlcOpenedMedia = null
         libVlc = null
-        attachedVlcLayout = null
+        // attachedVlcLayout is intentionally kept: it is the UI's live layout and is cleared by
+        // detachVlcVideoLayout() when Compose disposes it (or in onClose()).
         vlcBoundLayout = null
 
         if (player == null && opened == null && lib == null) return
@@ -2106,6 +2107,7 @@ class VideoPlayerInstance(
     override fun onClose() {
         savePlaybackPosition()
         releaseVlc()
+        attachedVlcLayout = null
         appContext = null
         positionTrackingJob?.cancel()
         mediaNotificationHelper?.release()
