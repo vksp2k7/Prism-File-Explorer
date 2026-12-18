@@ -6,8 +6,8 @@ Sub-commands
            (closed issues, merged PRs + the issues they close, commits).
   version  Work out the next version / tag / versionCode.
   stamp    Patch versionName / versionCode in app/build.gradle.kts (CI checkout only).
-  notes    Generate release notes with Groq (falls back to a
-           deterministic generator) and make sure resolved issues are cited.
+  notes    Use optional custom notes, or generate notes with Groq (falling
+           back to a deterministic generator) and cite resolved issues.
 
 Only the standard library and the preinstalled `gh` CLI are used.
 """
@@ -56,7 +56,6 @@ APK_ABIS = [
     ("arm64-v8a", "Most modern phones and tablets (64-bit ARM)"),
     ("armeabi-v7a", "Older 32-bit ARM devices"),
     ("x86_64", "Emulators, Chromebooks and Intel/AMD Android devices"),
-    ("x86", "Legacy 32-bit x86 devices and emulators"),
     ("universal", "Works on every device (larger download)"),
 ]
 
@@ -671,18 +670,29 @@ def add_uncited_issues(sections: dict[str, list[dict]], evidence: dict) -> int:
     return added
 
 
-def render_notes(sections: dict[str, list[dict]], version: str, tag: str, evidence: dict, repo: str, app: str) -> str:
+def render_notes(
+    sections: dict[str, list[dict]],
+    version: str,
+    tag: str,
+    evidence: dict,
+    repo: str,
+    app: str,
+    custom_notes: str | None = None,
+) -> str:
     lines = [f"# Release Notes v{version}", ""]
-    for name, emoji in CATEGORIES.items():
-        items = sections.get(name)
-        if not items:
-            continue
-        lines.append(f"### {emoji} {name}")
-        for it in items:
-            lines.append(f"* **{it['title']}:** {it['description']} {' '.join(it['refs'])}")
-        lines.append("")
-    if len(lines) == 2:
-        lines += ["Maintenance release.", ""]
+    if custom_notes:
+        lines += [custom_notes.strip(), ""]
+    else:
+        for name, emoji in CATEGORIES.items():
+            items = sections.get(name)
+            if not items:
+                continue
+            lines.append(f"### {emoji} {name}")
+            for it in items:
+                lines.append(f"* **{it['title']}:** {it['description']} {' '.join(it['refs'])}")
+            lines.append("")
+        if len(lines) == 2:
+            lines += ["Maintenance release.", ""]
     base = f"https://github.com/{repo}/releases/download/{tag}"
     lines += ["### 📦 Downloads", "| APK | Best for |", "|---|---|"]
     for abi, desc in APK_ABIS:
@@ -700,41 +710,45 @@ def cmd_notes(args: argparse.Namespace) -> None:
     tag = f"v{args.version}"
     allowed = {i["ref"] for i in evidence["issues"]} | {p["ref"] for p in evidence["prs"]} | {c["ref"] for c in evidence["commits"]}
 
-    use_ai = (os.environ.get("AI_NOTES", "") or "true").strip().lower() != "false"
-    api_key = os.environ.get("GROQ_API_KEY", "")
+    custom_notes = os.environ.get("CUSTOM_RELEASE_NOTES", "").strip()
     sections: dict[str, list[dict]] | None = None
-    used = "fallback"
+    used = "custom" if custom_notes else "fallback"
 
-    if use_ai and api_key and allowed:
-        models = []
-        for m in (os.environ.get("RELEASE_NOTES_MODEL", "").strip(), DEFAULT_MODEL):
-            if m and m not in models:
-                models.append(m)
-        messages = build_messages(evidence, args.version)
-        for model in models:
-            try:
-                parsed = parse_model_json(call_groq(messages, model, api_key))
-                candidate = sanitise_sections(parsed, allowed)
-                if not candidate:
-                    raise ValueError("model returned no valid, cited entries")
-                sections, used = candidate, model
-                break
-            except Exception as exc:  # noqa: BLE001 - any failure falls through to the next option
-                warn(f"AI notes failed with {model}: {exc}")
-    elif use_ai:
-        warn("AI notes skipped (no GROQ_API_KEY or nothing to summarise); using fallback generator")
+    if not custom_notes:
+        use_ai = (os.environ.get("AI_NOTES", "") or "true").strip().lower() != "false"
+        api_key = os.environ.get("GROQ_API_KEY", "")
+        if use_ai and api_key and allowed:
+            models = []
+            for m in (os.environ.get("RELEASE_NOTES_MODEL", "").strip(), DEFAULT_MODEL):
+                if m and m not in models:
+                    models.append(m)
+            messages = build_messages(evidence, args.version)
+            for model in models:
+                try:
+                    parsed = parse_model_json(call_groq(messages, model, api_key))
+                    candidate = sanitise_sections(parsed, allowed)
+                    if not candidate:
+                        raise ValueError("model returned no valid, cited entries")
+                    sections, used = candidate, model
+                    break
+                except Exception as exc:  # noqa: BLE001 - any failure falls through to the next option
+                    warn(f"AI notes failed with {model}: {exc}")
+        elif use_ai:
+            warn("AI notes skipped (no GROQ_API_KEY or nothing to summarise); using fallback generator")
 
-    if sections is None:
-        sections = fallback_sections(evidence)
-    added = add_uncited_issues(sections, evidence)
-    if added:
-        log(f"added {added} closed issue(s) the notes had not cited")
+        if sections is None:
+            sections = fallback_sections(evidence)
+        added = add_uncited_issues(sections, evidence)
+        if added:
+            log(f"added {added} closed issue(s) the notes had not cited")
 
-    notes = render_notes(sections, args.version, tag, evidence, repo, args.app_name)
+    notes = render_notes(
+        sections or {}, args.version, tag, evidence, repo, args.app_name, custom_notes=custom_notes or None
+    )
     with open(args.out, "w", encoding="utf-8") as fh:
         fh.write(notes)
 
-    total = sum(len(v) for v in sections.values())
+    total = 1 if custom_notes else sum(len(v) for v in (sections or {}).values())
     write_summary(f"### Release notes ({used}, {total} entries)\n\n{notes}")
     log(f"notes written to {args.out} using {used}")
 

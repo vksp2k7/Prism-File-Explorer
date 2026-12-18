@@ -5,6 +5,7 @@ name: Release
 #   * bump = auto      : major if an item is labelled "breaking", minor if labelled
 #                        "enhancement"/"feature", otherwise patch.
 #   * version          : optional explicit version (e.g. 2.6) - overrides bump.
+#   * release_notes    : optional custom Markdown; replaces generated change notes.
 #   * dry_run          : build + generate notes, but do not tag or publish.
 #   You can also push a tag such as v2.6 yourself; the workflow then releases that tag.
 #
@@ -40,6 +41,11 @@ on:
         description: "Write release notes with AI (GitHub Models)"
         type: boolean
         default: true
+      release_notes:
+        description: "Optional custom Markdown notes; replaces generated notes but keeps download links"
+        type: string
+        required: false
+        default: ""
       dry_run:
         description: "Build and generate notes only; do not tag or publish"
         type: boolean
@@ -114,6 +120,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
           AI_NOTES: ${{ github.event.inputs.ai_notes }}
           RELEASE_NOTES_MODEL: ${{ vars.RELEASE_NOTES_MODEL }}
+          CUSTOM_RELEASE_NOTES: ${{ github.event.inputs.release_notes }}
 
       - name: Upload release metadata
         uses: actions/upload-artifact@v7
@@ -197,7 +204,7 @@ jobs:
             --code "$VERSION_CODE"
 
       - name: Build release APKs
-        run: ./gradlew --no-daemon --stacktrace assembleRelease
+        run: ./gradlew --no-daemon --stacktrace -Pabis=all assembleRelease
 
       - name: Verify, rename and checksum APKs
         run: |
@@ -207,7 +214,8 @@ jobs:
           SRC=app/build/outputs/apk/release
           mkdir -p dist
           ref_cert=""
-          for abi in arm64-v8a armeabi-v7a x86_64 x86 universal; do
+          # app/build.gradle.kts intentionally excludes x86 because its native dependencies are unavailable.
+          for abi in arm64-v8a armeabi-v7a x86_64 universal; do
             apk="$SRC/app-$abi-release.apk"
             if [ ! -f "$apk" ]; then
               echo "::error::Expected APK not found: $apk"
